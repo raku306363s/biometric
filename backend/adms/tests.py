@@ -1,3 +1,245 @@
-from django.test import TestCase
+from datetime import datetime
 
-# Create your tests here.
+from django.contrib.auth.models import Group, User
+from django.test import TestCase, override_settings
+from django.utils import timezone
+
+from . import protocol
+from .models import (
+    AttendancePunch,
+    BiometricDevice,
+    DeviceCommand,
+    DeviceRequestLog,
+    DeviceUser,
+    EmployeePinMapping,
+)
+
+SN1 = "OIN6110056102601613"
+SN2 = "OIN7050057051700938"
+SAMPLE = "1011\t2026-12-01 16:34:31\t5\t1\t0\t0\t0\t0\t0\n"
+
+
+class ProtocolTests(TestCase):
+    def test_parse_attlog_line_from_x990(self):
+        record = protocol.parse_attlog_line("WiINCDC275\t2026-12-01 16:10:41\t5\t1\t0\t0\t0\t0\t0")
+        self.assertEqual(record["pin"], "WiINCDC275")
+        self.assertEqual(record["punch_time"], datetime(2026, 12, 1, 16, 10, 41))
+        self.assertEqual(record["state"], "5")
+        self.assertEqual(record["verify"], "1")
+
+    def test_parse_attlog_accepts_short_and_space_separated_lines(self):
+        self.assertEqual(protocol.parse_attlog_line("5\t2026-12-01 16:12:05")["pin"], "5")
+        record = protocol.parse_attlog_line("1004 2026-12-01 08:00:00 0 4")
+        self.assertEqual(record["verify"], "4")
+
+    def test_parse_attlog_rejects_garbage(self):
+        self.assertIsNone(protocol.parse_attlog_line(""))
+        self.assertIsNone(protocol.parse_attlog_line("1004\tnot-a-date\t5"))
+
+    def test_parse_info(self):
+        info = protocol.parse_info("Ver 2.0.3.test-20160304,50,37,43296,192.168.1.224,10,-1,0,0,100")
+        self.assertEqual(info["firmware_version"], "2.0.3.test-20160304")
+        self.assertEqual(info["user_count"], 50)
+        self.assertEqual(info["fingerprint_count"], 37)
+        self.assertEqual(info["attendance_count"], 43296)
+
+    def test_devicecmd_and_redact(self):
+        self.assertEqual(
+            protocol.parse_devicecmd_body("ID=7&Return=0&CMD=INFO\n"),
+            [{"id": 7, "return": "0", "cmd": "INFO"}],
+        )
+        self.assertEqual(
+            protocol.redact("USER PIN=1 Name=A Passwd=1234 Card=9"),
+            "USER PIN=1 Name=A Passwd=*** Card=9",
+        )
+
+
+class ReceiverTests(TestCase):
+    def setUp(self):
+        self.device = BiometricDevice.objects.create(
+            name="eSSL X990 - Device 1", serial_number=SN1, ip_address="192.168.1.224"
+        )
+        self.device2 = BiometricDevice.objects.create(
+            name="eSSL X990 - Device 2", serial_number=SN2, ip_address="192.168.1.221"
+        )
+
+    def post_attlog(self, body, serial=SN1):
+        return self.client.post(
+            f"/iclock/cdata.aspx?SN={serial}&table=ATTLOG&Stamp=9999",
+            data=body,
+            content_type="text/plain",
+        )
+
+    def test_attlog_is_stored_once(self):
+        response = self.post_attlog(SAMPLE)
+        self.assertEqual(response.content, b"OK: 1")
+        self.post_attlog(SAMPLE)
+        self.assertEqual(AttendancePunch.objects.count(), 1)
+        punch = AttendancePunch.objects.get()
+        self.assertEqual(punch.employee_pin, "1011")
+        self.assertEqual(
+            timezone.localtime(punch.punch_time).strftime("%Y-%m-%d %H:%M:%S"),
+            "2026-12-01 16:34:31",
+        )
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.attlog_stamp, "9999")
+        self.assertIsNotNone(self.device.last_attlog_at)
+
+    def test_dedupe_key_matches_original_receiver(self):
+        import hashlib
+
+        self.post_attlog(SAMPLE)
+        expected = hashlib.sha256(f"{SN1}|{SAMPLE.strip()}".encode()).hexdigest()
+        self.assertEqual(AttendancePunch.objects.get().transaction_key, expected)
+
+    def test_unknown_device_is_logged_not_stored(self):
+        response = self.post_attlog(SAMPLE, serial="UNKNOWN")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(AttendancePunch.objects.count(), 0)
+        self.assertEqual(DeviceRequestLog.objects.count(), 1)
+
+    def test_legacy_mode_answers_ok(self):
+        response = self.client.get(f"/iclock/cdata.aspx?SN={SN1}&options=all")
+        self.assertEqual(response.content, b"OK")
+
+    @override_settings(ADMS_FULL_PROTOCOL_SERIALS=[SN1])
+    def test_registration_returns_options(self):
+        response = self.client.get(f"/iclock/cdata.aspx?SN={SN1}&options=all&pushver=2.2.14")
+        body = response.content.decode()
+        self.assertTrue(body.startswith(f"GET OPTION FROM: {SN1}\n"))
+        self.assertIn("ATTLOGStamp=9999", body)
+        self.assertIn("TransFlag=1111000000", body)
+        self.assertNotIn("TimeZone", body)
+
+        # Device 2 is not in the list and keeps the old answer.
+        response = self.client.get(f"/iclock/cdata.aspx?SN={SN2}&options=all")
+        self.assertEqual(response.content, b"OK")
+
+    def test_getrequest_info_updates_device(self):
+        self.client.get(
+            f"/iclock/getrequest.aspx?SN={SN1}&INFO=Ver%202.0.3.test-20160304,50,37,43296,192.168.1.224,10,-1,0,0,100"
+        )
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.user_count, 50)
+        self.assertEqual(self.device.attendance_count, 43296)
+        self.assertIsNotNone(self.device.last_seen)
+
+    @override_settings(ADMS_FULL_PROTOCOL_SERIALS=["*"])
+    def test_command_queue_round_trip(self):
+        command = DeviceCommand.objects.create(device=self.device, command="INFO")
+        response = self.client.get(f"/iclock/getrequest.aspx?SN={SN1}")
+        self.assertEqual(response.content.decode(), f"C:{command.id}:INFO\n")
+        command.refresh_from_db()
+        self.assertEqual(command.status, "SENT")
+
+        # Nothing left to send.
+        self.assertEqual(self.client.get(f"/iclock/getrequest.aspx?SN={SN1}").content, b"OK")
+
+        self.client.post(
+            f"/iclock/devicecmd.aspx?SN={SN1}",
+            data=f"ID={command.id}&Return=0&CMD=INFO\n",
+            content_type="text/plain",
+        )
+        command.refresh_from_db()
+        self.assertEqual(command.status, "SUCCESS")
+
+    def test_legacy_mode_does_not_send_commands(self):
+        DeviceCommand.objects.create(device=self.device, command="INFO")
+        self.assertEqual(self.client.get(f"/iclock/getrequest.aspx?SN={SN1}").content, b"OK")
+        self.assertEqual(DeviceCommand.objects.get().status, "PENDING")
+
+    def test_operlog_users_saved_and_password_redacted(self):
+        self.client.post(
+            f"/iclock/cdata.aspx?SN={SN1}&table=OPERLOG&Stamp=1",
+            data="USER PIN=1011\tName=Basil\tPri=0\tPasswd=4321\tCard=55\n",
+            content_type="text/plain",
+        )
+        user = DeviceUser.objects.get()
+        self.assertEqual(user.pin, "1011")
+        self.assertEqual(user.card_number, "55")
+        self.assertNotIn("4321", DeviceRequestLog.objects.get().raw_body)
+
+
+class ReportTests(TestCase):
+    def setUp(self):
+        self.device = BiometricDevice.objects.create(
+            name="Door 1", serial_number=SN1, ip_address="192.168.1.224"
+        )
+        DeviceUser.objects.create(device=self.device, pin="1011", name="Basil")
+        DeviceUser.objects.create(device=self.device, pin="1012", name="Anu")
+        EmployeePinMapping.objects.create(
+            device=self.device, device_pin="1011", employee_code="Intern1011", status="VERIFIED"
+        )
+        body = (
+            "1011\t2026-12-01 09:02:00\t5\t1\t0\t0\t0\t0\t0\n"
+            "1011\t2026-12-01 13:00:00\t5\t1\t0\t0\t0\t0\t0\n"
+            "1011\t2026-12-01 18:32:30\t5\t1\t0\t0\t0\t0\t0\n"
+            "WiINCDC275\t2026-12-01 10:00:00\t5\t4\t0\t0\t0\t0\t0\n"
+        )
+        self.client.post(
+            f"/iclock/cdata.aspx?SN={SN1}&table=ATTLOG&Stamp=9999",
+            data=body,
+            content_type="text/plain",
+        )
+
+        hr = Group.objects.create(name="HR")
+        self.user = User.objects.create_user("hr", password="pw-for-tests-only")
+        self.user.groups.add(hr)
+
+    def test_reports_need_login(self):
+        self.assertEqual(self.client.get("/api/reports/daily/").status_code, 401)
+
+    def test_daily_report(self):
+        self.client.force_login(self.user)
+        data = self.client.get(
+            "/api/reports/daily/?start=2026-12-01&end=2026-12-01&include_absent=1"
+        ).json()
+        rows = {r["employee_pin"]: r for r in data["rows"]}
+        self.assertEqual(rows["1011"]["first_punch"], "09:02:00")
+        self.assertEqual(rows["1011"]["last_punch"], "18:32:30")
+        self.assertEqual(rows["1011"]["worked"], "9:30")
+        self.assertEqual(rows["1011"]["punch_count"], 3)
+        self.assertEqual(rows["1011"]["employee_code"], "Intern1011")
+        self.assertEqual(rows["1011"]["name"], "Basil")
+        self.assertEqual(rows["WiINCDC275"]["status"], "Single punch")
+        self.assertEqual(rows["1012"]["status"], "Absent")
+        self.assertEqual(data["summary"]["present"], 1)
+
+    def test_bad_range(self):
+        self.client.force_login(self.user)
+        response = self.client.get("/api/reports/daily/?start=2026-12-05&end=2026-12-01")
+        self.assertEqual(response.status_code, 400)
+
+    def test_punch_list_and_exports(self):
+        self.client.force_login(self.user)
+        data = self.client.get("/api/reports/punches/?start=2026-12-01").json()
+        self.assertEqual(data["count"], 4)
+        self.assertEqual(data["rows"][0]["verify"], "Fingerprint")
+
+        csv_response = self.client.get(
+            "/api/reports/daily/export/?start=2026-12-01&format=csv"
+        )
+        self.assertEqual(csv_response["Content-Type"], "text/csv; charset=utf-8")
+        self.assertIn("attendance-daily-2026-12-01.csv", csv_response["Content-Disposition"])
+        self.assertIn("Basil", csv_response.content.decode("utf-8-sig"))
+
+        xlsx_response = self.client.get(
+            "/api/reports/punches/export/?start=2026-12-01&format=xlsx"
+        )
+        self.assertEqual(xlsx_response.status_code, 200)
+        self.assertTrue(xlsx_response.content.startswith(b"PK"))
+
+    @override_settings(ADMS_FULL_PROTOCOL_SERIALS=[SN1])
+    def test_only_admin_can_queue_commands(self):
+        self.client.force_login(self.user)
+        url = f"/api/devices/{self.device.id}/commands/"
+        response = self.client.post(url, data={"command": "INFO"}, content_type="application/json")
+        self.assertEqual(response.status_code, 403)
+
+        admin = User.objects.create_superuser("admin", password="pw-for-tests-only")
+        self.client.force_login(admin)
+        response = self.client.post(url, data={"command": "REBOOT"}, content_type="application/json")
+        self.assertEqual(response.status_code, 400)
+        response = self.client.post(url, data={"command": "info"}, content_type="application/json")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(DeviceCommand.objects.get().command, "INFO")

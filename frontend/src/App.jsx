@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import './App.css'
+import ReportsPage from './ReportsPage'
 
 function App() {
   const [page, setPage] = useState('dashboard')
@@ -15,6 +16,8 @@ function App() {
   const [detailData, setDetailData] = useState(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
+  const [commandBusy, setCommandBusy] = useState(false)
+  const [commandMessage, setCommandMessage] = useState('')
 
   const [deviceUsers, setDeviceUsers] = useState([])
   const [usersLoading, setUsersLoading] = useState(false)
@@ -254,6 +257,30 @@ function App() {
     loadEmployeeMappings()
   }, [page, user, loadEmployeeMappings])
 
+  const queueCommand = async (deviceId, command) => {
+    setCommandBusy(true)
+    setCommandMessage('')
+    try {
+      const response = await fetch(`/api/devices/${deviceId}/commands/`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': csrfToken,
+        },
+        body: JSON.stringify({ command }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+      setCommandMessage(`${command} queued. It will be sent on the next device poll.`)
+      loadDeviceDetail(deviceId)
+    } catch (err) {
+      setCommandMessage(err.message || 'Unable to queue command')
+    } finally {
+      setCommandBusy(false)
+    }
+  }
+
   const stats = dashboard?.statistics
   const devices = dashboard?.devices || []
   const punches = dashboard?.recent_attendance || []
@@ -372,8 +399,8 @@ function App() {
               </button>
             </>
           )}
-          {(user.role === 'Administrator' || user.role === 'HR' || user.role === 'Viewer') && (
-            <button className="nav-disabled" title="Coming soon">
+          {['Administrator', 'HR', 'Viewer'].includes(user.role) && (
+            <button className={page === 'reports' ? 'active' : ''} onClick={() => navigate('reports')}>
               ▤ <span>Reports</span>
             </button>
           )}
@@ -396,6 +423,7 @@ function App() {
                 'device-detail': 'Devices / Device Details',
                 'device-users': 'Device Users',
                 'employee-mappings': 'Employee Mapping',
+                reports: 'Attendance Reports',
               }[page] || 'Overview'}
             </div>
             <h1>{{
@@ -404,6 +432,7 @@ function App() {
               'device-detail': 'Device Details',
               'device-users': 'Device Users',
               'employee-mappings': 'Employee Mapping',
+              reports: 'Attendance Reports',
             }[page] || 'Dashboard'}</h1>
           </div>
           <div className="profile">
@@ -467,11 +496,13 @@ function App() {
                 <div className="stat-note">Records stored in database</div>
               </div>
 
-              <div className="stat-card">
+              <div className="stat-card clickable-device" onClick={() => navigate('reports')}>
                 <span className="stat-icon orange">♙</span>
-                <div className="stat-label">Unique Employee PINs</div>
-                <div className="stat-value">{loading ? '—' : stats?.unique_employee_pins ?? 0}</div>
-                <div className="stat-note">Awaiting employee mapping</div>
+                <div className="stat-label">Present Today</div>
+                <div className="stat-value">{loading ? '—' : stats?.present_today ?? 0}</div>
+                <div className="stat-note">
+                  {loading ? 'Loading...' : `${stats?.punches_today ?? 0} punches today · ${stats?.unique_employee_pins ?? 0} PINs seen overall`}
+                </div>
               </div>
             </section>
 
@@ -506,6 +537,7 @@ function App() {
                     <div className="device-detail"><span>IP Address</span><strong>{device.ip_address}</strong></div>
                     <div className="device-detail"><span>Port</span><strong>{device.port}</strong></div>
                     <div className="device-detail"><span>Last communication</span><strong>{formatDate(device.last_seen)}</strong></div>
+                    <div className="device-detail"><span>Last attendance upload</span><strong>{formatDate(device.last_attlog_at)}</strong></div>
                     <div className="device-note">{device.is_active ? 'Device active' : 'Device deactivated'}</div>
                     <button className="manage-link" onClick={() => navigate('devices')}>Manage device →</button>
                   </article>
@@ -626,8 +658,15 @@ function App() {
                     <div className="device-detail"><span>IP Address</span><strong>{device.ip_address}</strong></div>
                     <div className="device-detail"><span>Communication port</span><strong>{device.port}</strong></div>
                     <div className="device-detail"><span>Last communication</span><strong>{formatDate(device.last_seen)}</strong></div>
+                    <div className="device-detail"><span>Last attendance upload</span><strong>{formatDate(device.last_attlog_at)}</strong></div>
+                    <div className="device-detail"><span>Firmware</span><strong>{device.firmware_version || '—'}</strong></div>
+                    <div className="device-detail"><span>Users / fingerprints / logs</span><strong>{device.user_count ?? '—'} / {device.fingerprint_count ?? '—'} / {device.attendance_count ?? '—'}</strong></div>
                     <div className="device-detail"><span>Registered on</span><strong>{formatDate(device.created_at)}</strong></div>
-                    <div className="device-note">{device.is_active ? 'Active device' : 'Deactivated device'}</div>
+                    <div className="device-note">
+                      {device.is_active ? 'Active device' : 'Deactivated device'}
+                      {' · '}
+                      {device.full_protocol ? 'Full protocol enabled' : 'Basic mode (attendance only)'}
+                    </div>
                   </article>
                 ))}
               </div>
@@ -734,6 +773,79 @@ function App() {
                       <span>Registered on</span>
                       <strong>{formatDate(detailData.device.created_at)}</strong>
                     </div>
+                    <div className="detail-row">
+                      <span>Last attendance upload</span>
+                      <strong>{formatDate(detailData.device.last_attlog_at)}</strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Firmware (Push service)</span>
+                      <strong>{detailData.device.firmware_version || 'Not reported yet'}</strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Users / fingerprints / attendance logs on device</span>
+                      <strong>
+                        {detailData.device.user_count ?? '—'} / {detailData.device.fingerprint_count ?? '—'} / {detailData.device.attendance_count ?? '—'}
+                      </strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Counts reported</span>
+                      <strong>{formatDate(detailData.device.info_updated_at)}</strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Protocol mode</span>
+                      <strong>{detailData.device.full_protocol ? 'Full (options and commands)' : 'Basic (attendance only)'}</strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Last registration handshake</span>
+                      <strong>{formatDate(detailData.device.registered_at)}</strong>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="section">
+                  <div className="section-heading">
+                    <div>
+                      <h2>Device Commands</h2>
+                      <p>Commands are delivered the next time the device polls the server</p>
+                    </div>
+                  </div>
+                  {user.role === 'Administrator' && detailData.device.full_protocol && (
+                    <div className="command-buttons">
+                      {Object.entries(detailData.allowed_commands || {}).map(([command, description]) => (
+                        <button
+                          key={command}
+                          className="refresh-button"
+                          title={description}
+                          disabled={commandBusy}
+                          onClick={() => queueCommand(detailData.device.id, command)}
+                        >
+                          {command}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {commandMessage && <p className="page-note">{commandMessage}</p>}
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr><th>COMMAND</th><th>STATUS</th><th>RETURN</th><th>QUEUED</th><th>SENT</th><th>COMPLETED</th></tr>
+                      </thead>
+                      <tbody>
+                        {(detailData.commands || []).map(command => (
+                          <tr key={command.id}>
+                            <td><strong>{command.command}</strong></td>
+                            <td>{command.status}</td>
+                            <td>{command.return_code || '—'}</td>
+                            <td>{formatDate(command.created_at)}</td>
+                            <td>{command.sent_at ? formatDate(command.sent_at) : '—'}</td>
+                            <td>{command.completed_at ? formatDate(command.completed_at) : '—'}</td>
+                          </tr>
+                        ))}
+                        {(detailData.commands || []).length === 0 && (
+                          <tr><td colSpan="6">No commands sent to this device.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
                   </div>
                 </section>
 
@@ -919,6 +1031,8 @@ function App() {
             </section>
           </>
         )}
+
+        {page === 'reports' && <ReportsPage devices={devices} />}
 
         <footer>
           © 2026 WiSilica Biometric Management

@@ -15,6 +15,10 @@ ALLOWED_HOSTS = [
 
 CSRF_TRUSTED_ORIGINS = [
     "http://192.168.1.33:8080",
+] + [
+    origin.strip()
+    for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "").split(",")
+    if origin.strip()
 ]
 
 INSTALLED_APPS = [
@@ -58,17 +62,26 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "config.wsgi.application"
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.environ["POSTGRES_DB"],
-        "USER": os.environ["POSTGRES_USER"],
-        "PASSWORD": os.environ["POSTGRES_PASSWORD"],
-        "HOST": os.getenv("DB_HOST", "db"),
-        "PORT": os.getenv("DB_PORT", "5432"),
-        "CONN_MAX_AGE": 60,
+if os.getenv("DJANGO_DB") == "sqlite":
+    # Only for running the test suite outside Docker.
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": BASE_DIR / "test.sqlite3",
+        }
     }
-}
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.environ["POSTGRES_DB"],
+            "USER": os.environ["POSTGRES_USER"],
+            "PASSWORD": os.environ["POSTGRES_PASSWORD"],
+            "HOST": os.getenv("DB_HOST", "db"),
+            "PORT": os.getenv("DB_PORT", "5432"),
+            "CONN_MAX_AGE": 60,
+        }
+    }
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -86,3 +99,38 @@ STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+
+# ---------------------------------------------------------------------------
+# ADMS / iclock push protocol
+# ---------------------------------------------------------------------------
+
+def _csv_env(name):
+    return [v.strip() for v in os.getenv(name, "").split(",") if v.strip()]
+
+
+# Serial numbers that get the full protocol (registration options and the
+# command queue). Use "*" for every active device. Devices not listed keep
+# the old behaviour: every request answered with "OK". Attendance uploads
+# are stored for all active devices either way.
+ADMS_FULL_PROTOCOL_SERIALS = _csv_env("ADMS_FULL_PROTOCOL_SERIALS")
+
+ADMS_OPTIONS = {
+    "attlog_stamp": os.getenv("ADMS_ATTLOG_STAMP", "9999"),
+    "operlog_stamp": os.getenv("ADMS_OPERLOG_STAMP", "9999"),
+    "error_delay": os.getenv("ADMS_ERROR_DELAY", "60"),
+    "delay": os.getenv("ADMS_DELAY", "30"),
+    "trans_times": os.getenv("ADMS_TRANS_TIMES", "00:00;14:05"),
+    "trans_interval": os.getenv("ADMS_TRANS_INTERVAL", "1"),
+    # Older Push 2.x firmware expects the 10-digit bit mask:
+    # AttLog, OpLog, AttPhoto, EnrollFP, EnrollUser, FPImag, ChgUser, ChgFP...
+    "trans_flag": os.getenv("ADMS_TRANS_FLAG", "1111000000"),
+    # Leave empty so the device keeps its own clock settings.
+    "timezone": os.getenv("ADMS_TIMEZONE", ""),
+}
+
+# A device counts as online if it polled within this many minutes.
+ADMS_ONLINE_MINUTES = int(os.getenv("ADMS_ONLINE_MINUTES", "2"))
+
+# Days of raw request logs kept by `manage.py prune_request_logs`.
+ADMS_REQUEST_LOG_DAYS = int(os.getenv("ADMS_REQUEST_LOG_DAYS", "30"))

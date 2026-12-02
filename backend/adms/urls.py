@@ -1,5 +1,8 @@
 from django.urls import path, re_path
-from . import views, auth_views
+from . import auth_views, reports, views
+
+ANY_ROLE = auth_views.require_roles("Administrator", "HR", "Viewer")
+ADMIN_ONLY = auth_views.require_roles("Administrator")
 
 urlpatterns = [
     path("health/", views.health, name="health"),
@@ -46,6 +49,34 @@ urlpatterns = [
             views.employee_mappings_api
         ),
         name="employee_mappings_api",
+    ),
+
+    path(
+        "api/devices/<int:device_id>/commands/",
+        ADMIN_ONLY(views.queue_device_command),
+        name="queue_device_command",
+    ),
+
+    # Attendance reports and downloads
+    path(
+        "api/reports/daily/",
+        ANY_ROLE(reports.daily_report_api),
+        name="daily_report_api",
+    ),
+    path(
+        "api/reports/daily/export/",
+        ANY_ROLE(reports.export_daily_report),
+        name="daily_report_export",
+    ),
+    path(
+        "api/reports/punches/",
+        ANY_ROLE(reports.punches_report_api),
+        name="punches_report_api",
+    ),
+    path(
+        "api/reports/punches/export/",
+        ANY_ROLE(reports.export_punches_report),
+        name="punches_report_export",
     ),
 
     # Device communication remains independent of browser login
