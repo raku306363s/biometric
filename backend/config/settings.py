@@ -139,3 +139,8 @@ ADMS_ONLINE_MINUTES = int(os.getenv("ADMS_ONLINE_MINUTES", "2"))
 
 # Days of raw request logs kept by `manage.py prune_request_logs`.
 ADMS_REQUEST_LOG_DAYS = int(os.getenv("ADMS_REQUEST_LOG_DAYS", "30"))
+
+# Attendance page: first punch after this time (plus the grace minutes)
+# counts as late.
+ATTENDANCE_WORK_START = os.getenv("ATTENDANCE_WORK_START", "09:30")
+ATTENDANCE_LATE_GRACE_MINUTES = int(os.getenv("ATTENDANCE_LATE_GRACE_MINUTES", "0"))

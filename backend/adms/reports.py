@@ -409,3 +409,87 @@ def export_daily_report(request):
 
 def export_punches_report(request):
     return export_report(request, "punches")
+
+
+# ---------------------------------------------------------------------------
+# Today's attendance (live page)
+# ---------------------------------------------------------------------------
+
+def _work_start():
+    from django.conf import settings
+
+    value = getattr(settings, "ATTENDANCE_WORK_START", "09:30")
+    try:
+        hours, minutes = (int(part) for part in value.split(":")[:2])
+        return time(hours, minutes)
+    except ValueError:
+        return time(9, 30)
+
+
+def today_attendance_api(request):
+    """
+    GET ?date=YYYY-MM-DD (default today) [&device_id=]
+
+    Present = at least one punch that day. Absent = registered device user
+    with no punch. Late = first punch after ATTENDANCE_WORK_START plus
+    ATTENDANCE_LATE_GRACE_MINUTES.
+    """
+    from django.conf import settings
+
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        day = _parse_date(request.GET.get("date", "").strip(), timezone.localdate())
+        params = {"start": day.isoformat(), "end": day.isoformat(), "include_absent": "1"}
+        if request.GET.get("device_id"):
+            params["device_id"] = request.GET["device_id"]
+        filters = parse_filters(params)
+        rows = daily_rows(filters)
+    except ReportError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+
+    work_start = _work_start()
+    grace = int(getattr(settings, "ATTENDANCE_LATE_GRACE_MINUTES", 0))
+    late_after = (
+        datetime.combine(day, work_start) + timedelta(minutes=grace)
+    ).time()
+
+    present, absent = [], []
+    for row in rows:
+        if row["status"] == "Absent":
+            absent.append(row)
+            continue
+        first = time.fromisoformat(row["first_punch"])
+        row["late"] = first > late_after
+        row["late_minutes"] = (
+            int((datetime.combine(day, first) - datetime.combine(day, work_start)).total_seconds() // 60)
+            if row["late"] else 0
+        )
+        row["inside"] = row["punch_count"] % 2 == 1
+        present.append(row)
+
+    present.sort(key=lambda r: r["first_punch"])
+    absent.sort(key=lambda r: (r["name"].lower() or "~", r["employee_pin"]))
+
+    recent = punch_rows(filters)[-25:][::-1]
+    total_punches = punch_queryset(filters).count()
+
+    return JsonResponse({
+        "date": day.isoformat(),
+        "is_today": day == timezone.localdate(),
+        "generated_at": timezone.localtime().isoformat(),
+        "work_start": work_start.strftime("%H:%M"),
+        "late_after": late_after.strftime("%H:%M"),
+        "summary": {
+            "total_punches": total_punches,
+            "present": len(present),
+            "absent": len(absent),
+            "late": sum(1 for r in present if r["late"]),
+            "on_time": sum(1 for r in present if not r["late"]),
+            "single_punch": sum(1 for r in present if r["punch_count"] == 1),
+        },
+        "present": present,
+        "absent": absent,
+        "recent_punches": recent,
+    })

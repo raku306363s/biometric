@@ -524,3 +524,16 @@ footer { display: flex; justify-content: space-between; color: #9aa3b2; font-siz
 .bulk-list { max-height: 180px; overflow-y: auto; border: 1px solid #edf0f5; border-radius: 8px; padding: 8px 10px; font-size: 12px; display: grid; gap: 4px; }
 .bulk-list span { color: #929bad; }
 .change-note.neutral { color: #64748b; white-space: normal; max-width: 320px; }
+
+/* Attendance (today) */
+.stat-button { text-align: left; font: inherit; cursor: pointer; }
+.stat-button.selected { border-color: #3479e8; box-shadow: 0 0 0 2px #dbe7ff; }
+.late-number { color: #b46a12; }
+.attendance-layout { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 20px; align-items: start; }
+.punch-feed { background: white; border: 1px solid #e9edf4; border-radius: 11px; max-height: 620px; overflow-y: auto; }
+.feed-item { display: flex; gap: 12px; padding: 11px 14px; border-bottom: 1px solid #f0f2f6; font-size: 12px; color: #26354d; }
+.feed-item strong { color: #3479e8; min-width: 40px; }
+.feed-item small { color: #929bad; }
+.sub-text { color: #929bad; font-size: 10px; margin-top: 2px; }
+@media (max-width: 1100px) { .attendance-layout { grid-template-columns: 1fr; } }
+.attendance-layout th, .attendance-layout td { padding: 13px 11px; }

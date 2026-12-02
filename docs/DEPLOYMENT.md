@@ -243,6 +243,20 @@ docker compose exec -T db pg_restore -U biometric_admin -d biometric_db --clean 
   < backups/before-reports-YYYYMMDD-HHMMSS.dump
 ```
 
+## Attendance page and the late time
+
+**Attendance** shows one day (today by default) and refreshes every 30
+seconds: punches, present, late, not punched yet, and the latest punches.
+Late means the first punch is after `ATTENDANCE_WORK_START` plus
+`ATTENDANCE_LATE_GRACE_MINUTES` (default 09:30, no grace). To change it:
+
+```bash
+cd /opt/wisilica-biometric
+echo 'ATTENDANCE_WORK_START=09:30' >> .env
+echo 'ATTENDANCE_LATE_GRACE_MINUTES=10' >> .env
+docker compose up -d backend
+```
+
 ## Reference
 
 * Report API (login required, any role):

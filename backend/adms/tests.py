@@ -504,3 +504,36 @@ class BulkDeleteAndPinChangeTests(TestCase):
         )
         self.assertEqual(FingerprintTemplate.objects.get(pin="1012").template, "WFla")
         self.assertNotIn("WFla", DeviceRequestLog.objects.order_by("-id").first().raw_body)
+
+
+@override_settings(ADMS_FULL_PROTOCOL_SERIALS=[], ATTENDANCE_WORK_START="09:30", ATTENDANCE_LATE_GRACE_MINUTES=10)
+class TodayAttendanceTests(TestCase):
+    def setUp(self):
+        self.d1 = BiometricDevice.objects.create(name="Door 1", serial_number=SN1, ip_address="192.168.1.224")
+        for pin, name in [("1011", "Basil"), ("1012", "Anu"), ("1013", "Ravi")]:
+            DeviceUser.objects.create(device=self.d1, pin=pin, name=name)
+        body = (
+            "1011\t2026-12-01 09:35:00\t5\t1\t0\t0\t0\t0\t0\n"   # within grace
+            "1011\t2026-12-01 18:00:00\t5\t1\t0\t0\t0\t0\t0\n"
+            "1012\t2026-12-01 10:05:00\t5\t1\t0\t0\t0\t0\t0\n"   # late by 35 min
+        )
+        self.client.post(
+            f"/iclock/cdata.aspx?SN={SN1}&table=ATTLOG&Stamp=9999", data=body, content_type="text/plain"
+        )
+        viewer = User.objects.create_user("viewer", password="pw-for-tests-only")
+        viewer.groups.add(Group.objects.create(name="Viewer"))
+        self.client.force_login(viewer)
+
+    def test_today_summary(self):
+        data = self.client.get("/api/attendance/today/?date=2026-12-01").json()
+        self.assertEqual(data["summary"], {
+            "total_punches": 3, "present": 2, "absent": 1, "late": 1, "on_time": 1, "single_punch": 1,
+        })
+        self.assertEqual(data["late_after"], "09:40")
+        rows = {r["employee_pin"]: r for r in data["present"]}
+        self.assertFalse(rows["1011"]["late"])
+        self.assertTrue(rows["1012"]["late"])
+        self.assertEqual(rows["1012"]["late_minutes"], 35)
+        self.assertTrue(rows["1012"]["inside"])
+        self.assertEqual(data["absent"][0]["employee_pin"], "1013")
+        self.assertEqual(data["recent_punches"][0]["time"], "18:00:00")

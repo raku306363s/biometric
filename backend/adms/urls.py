@@ -105,6 +105,11 @@ urlpatterns = [
 
     # Attendance reports and downloads
     path(
+        "api/attendance/today/",
+        ANY_ROLE(reports.today_attendance_api),
+        name="today_attendance_api",
+    ),
+    path(
         "api/reports/daily/",
         ANY_ROLE(reports.daily_report_api),
         name="daily_report_api",

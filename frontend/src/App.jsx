@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import './App.css'
 import ReportsPage from './ReportsPage'
+import AttendancePage from './AttendancePage'
 import EmployeeCodesEditor from './EmployeeCodesEditor'
 import { DeviceUserChanges, DeviceUserForm, privilegeLabel } from './DeviceUserAdmin'
 
@@ -391,6 +392,9 @@ function App() {
           <button className={page === 'dashboard' ? 'active' : ''} onClick={() => navigate('dashboard')}>
             ▦ <span>Dashboard</span>
           </button>
+          <button className={page === 'attendance' ? 'active' : ''} onClick={() => navigate('attendance')}>
+            ◷ <span>Attendance</span>
+          </button>
           <button className={page === 'devices' ? 'active' : ''} onClick={() => navigate('devices')}>
             ▣ <span>Devices</span>
           </button>
@@ -429,6 +433,7 @@ function App() {
                 'device-users': 'Device Users',
                 'employee-mappings': 'Employee Mapping',
                 reports: 'Attendance Reports',
+                attendance: 'Attendance',
               }[page] || 'Overview'}
             </div>
             <h1>{{
@@ -438,6 +443,7 @@ function App() {
               'device-users': 'Device Users',
               'employee-mappings': 'Employee Mapping',
               reports: 'Attendance Reports',
+              attendance: 'Attendance',
             }[page] || 'Dashboard'}</h1>
           </div>
           <div className="profile">
@@ -501,7 +507,7 @@ function App() {
                 <div className="stat-note">Records stored in database</div>
               </div>
 
-              <div className="stat-card clickable-device" onClick={() => navigate('reports')}>
+              <div className="stat-card clickable-device" onClick={() => navigate('attendance')}>
                 <span className="stat-icon orange">♙</span>
                 <div className="stat-label">Present Today</div>
                 <div className="stat-value">{loading ? '—' : stats?.present_today ?? 0}</div>
@@ -1119,6 +1125,7 @@ function App() {
         )}
 
         {page === 'reports' && <ReportsPage devices={devices} />}
+        {page === 'attendance' && <AttendancePage devices={devices} />}
 
         <footer>
           © 2026 WiSilica Biometric Management
