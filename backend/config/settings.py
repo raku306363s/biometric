@@ -129,6 +129,11 @@ ADMS_OPTIONS = {
     "timezone": os.getenv("ADMS_TIMEZONE", ""),
 }
 
+# How user add/edit/delete commands are written: "legacy" (DATA USER /
+# DATA DEL_USER, Push 2.x firmware such as the X990's 2.0.3) or "new"
+# (DATA UPDATE USERINFO / DATA DELETE USERINFO).
+ADMS_USER_COMMAND_STYLE = os.getenv("ADMS_USER_COMMAND_STYLE", "legacy")
+
 # A device counts as online if it polled within this many minutes.
 ADMS_ONLINE_MINUTES = int(os.getenv("ADMS_ONLINE_MINUTES", "2"))
 

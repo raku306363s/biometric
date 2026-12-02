@@ -502,3 +502,18 @@ footer { display: flex; justify-content: space-between; color: #9aa3b2; font-siz
 .row-actions { display: flex; gap: 6px; }
 .row-actions .refresh-button { padding: 6px 10px; font-size: 11px; }
 .mapping-message { background: #eef5ff; border: 1px solid #cfe0ff; border-radius: 8px; padding: 10px 12px; color: #26354d; margin-bottom: 12px; }
+
+/* Device user add / edit / delete */
+.primary-button, .danger-button { border: 0; border-radius: 8px; padding: 10px 16px; font-size: 13px; font-weight: 600; color: white; cursor: pointer; background: #3479e8; }
+.danger-button { background: #c03535; }
+.primary-button:disabled, .danger-button:disabled { opacity: .5; cursor: not-allowed; }
+.small-button { padding: 6px 10px; font-size: 11px; }
+.danger-outline { color: #c03535; }
+.modal-backdrop { position: fixed; inset: 0; background: rgba(17, 29, 53, .45); display: grid; place-items: center; z-index: 50; padding: 16px; }
+.modal-card { background: white; border-radius: 12px; padding: 24px; width: min(460px, 100%); max-height: calc(100vh - 32px); overflow-y: auto; display: grid; gap: 12px; }
+.modal-card h2 { margin: 0; font-size: 18px; }
+.modal-card label { display: grid; gap: 6px; font-size: 12px; color: #586477; }
+.modal-card input, .modal-card select { border: 1px solid #dbe3ef; border-radius: 8px; padding: 9px 10px; font-size: 13px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.danger-text { background: #fdecec; color: #8a2424; border-radius: 8px; padding: 10px 12px; font-size: 12px; margin: 0; }
+.change-note { font-size: 10px; color: #c03535; margin-top: 4px; }

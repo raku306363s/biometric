@@ -1,5 +1,5 @@
 from django.urls import path, re_path
-from . import auth_views, reports, views
+from . import auth_views, device_users, reports, views
 
 ANY_ROLE = auth_views.require_roles("Administrator", "HR", "Viewer")
 ADMIN_ONLY = auth_views.require_roles("Administrator")
@@ -43,6 +43,26 @@ urlpatterns = [
             views.device_users_api
         ),
         name="device_users_api",
+    ),
+    path(
+        "api/device-users/save/",
+        ADMIN_ONLY(device_users.save_device_user),
+        name="save_device_user",
+    ),
+    path(
+        "api/device-users/delete/",
+        ADMIN_ONLY(device_users.delete_device_user),
+        name="delete_device_user",
+    ),
+    path(
+        "api/device-user-changes/",
+        ANY_ROLE(device_users.device_user_changes_api),
+        name="device_user_changes_api",
+    ),
+    path(
+        "api/device-user-changes/<int:change_id>/cancel/",
+        ADMIN_ONLY(device_users.cancel_device_user_change),
+        name="cancel_device_user_change",
     ),
     path(
         "api/employee-mappings/",

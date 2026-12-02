@@ -315,3 +315,92 @@ class EmployeeCodeTests(TestCase):
         response = self.post(f"/api/employee-mappings/{jawad['mapping_id']}/delete/", {})
         self.assertEqual(response.status_code, 200)
         self.assertFalse(EmployeePinMapping.objects.filter(device_pin="174").exists())
+
+
+@override_settings(ADMS_FULL_PROTOCOL_SERIALS=[SN1])
+class DeviceUserManagementTests(TestCase):
+    def setUp(self):
+        self.d1 = BiometricDevice.objects.create(name="Door 1", serial_number=SN1, ip_address="192.168.1.224")
+        self.d2 = BiometricDevice.objects.create(name="Door 2", serial_number=SN2, ip_address="192.168.1.221")
+        DeviceUser.objects.create(device=self.d1, pin="1011", name="Basil", privilege="0", card_number="55")
+        self.admin = User.objects.create_superuser("admin", password="pw-for-tests-only")
+        self.hr = User.objects.create_user("hr", password="pw-for-tests-only")
+        self.hr.groups.add(Group.objects.create(name="HR"))
+
+    def post(self, url, data):
+        return self.client.post(url, data=data, content_type="application/json")
+
+    def poll_and_ack(self, return_code="0"):
+        body = self.client.get(f"/iclock/getrequest.aspx?SN={SN1}").content.decode()
+        ids = [line.split(":")[1] for line in body.splitlines() if line.startswith("C:")]
+        result = "\n".join(f"ID={i}&Return={return_code}&CMD=DATA" for i in ids)
+        self.client.post(f"/iclock/devicecmd.aspx?SN={SN1}", data=result, content_type="text/plain")
+        return body
+
+    def test_hr_cannot_change_device_users(self):
+        self.client.force_login(self.hr)
+        response = self.post("/api/device-users/save/", {"device_id": self.d1.id, "pin": "1011", "name": "X"})
+        self.assertEqual(response.status_code, 403)
+
+    def test_edit_user_round_trip_and_password_not_kept(self):
+        from .models import DeviceUserChange
+
+        self.client.force_login(self.admin)
+        response = self.post("/api/device-users/save/", {
+            "device_id": self.d1.id, "pin": "1011", "name": "Basil Mathew",
+            "privilege": "0", "card_number": "77", "password": "1234",
+        })
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["changes"][0]["command"], "DATA USER PIN=1011\tName=Basil Mathew\tPri=0\tPasswd=***\tCard=77\tGrp=1")
+
+        body = self.poll_and_ack()
+        self.assertIn("Passwd=1234", body)  # the device does get the password
+        self.assertNotIn("1234", DeviceCommand.objects.get().command)  # but it is not kept
+
+        change = DeviceUserChange.objects.get()
+        self.assertEqual(change.status, "ACKNOWLEDGED")
+        user = DeviceUser.objects.get(device=self.d1, pin="1011")
+        self.assertEqual((user.name, user.card_number), ("Basil Mathew", "77"))
+
+    def test_add_new_user(self):
+        self.client.force_login(self.admin)
+        self.post("/api/device-users/save/", {"device_id": self.d1.id, "pin": "WiINCDC300", "name": "New Person"})
+        self.poll_and_ack()
+        self.assertTrue(DeviceUser.objects.filter(device=self.d1, pin="WiINCDC300").exists())
+
+    def test_delete_needs_confirmation_and_failed_result_keeps_user(self):
+        self.client.force_login(self.admin)
+        response = self.post("/api/device-users/delete/", {"device_id": self.d1.id, "pin": "1011", "confirm_pin": "1"})
+        self.assertEqual(response.status_code, 400)
+
+        response = self.post("/api/device-users/delete/", {"device_id": self.d1.id, "pin": "1011", "confirm_pin": "1011"})
+        self.assertEqual(response.status_code, 201)
+        self.assertIn("DATA DEL_USER PIN=1011", self.poll_and_ack(return_code="-1"))
+        self.assertTrue(DeviceUser.objects.filter(pin="1011").exists())
+
+        self.post("/api/device-users/delete/", {"device_id": self.d1.id, "pin": "1011", "confirm_pin": "1011"})
+        self.poll_and_ack()
+        self.assertFalse(DeviceUser.objects.filter(pin="1011").exists())
+
+    def test_device_not_enabled_is_refused(self):
+        self.client.force_login(self.admin)
+        response = self.post("/api/device-users/save/", {"device_id": self.d2.id, "pin": "1011", "name": "X"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("not enabled", response.json()["error"])
+
+    def test_validation_and_cancel(self):
+        self.client.force_login(self.admin)
+        bad = self.post("/api/device-users/save/", {"device_id": self.d1.id, "pin": "a b", "name": "X"})
+        self.assertEqual(bad.status_code, 400)
+        bad = self.post("/api/device-users/save/", {"device_id": self.d1.id, "pin": "1", "password": "abc"})
+        self.assertEqual(bad.status_code, 400)
+
+        change_id = self.post("/api/device-users/save/", {"device_id": self.d1.id, "pin": "1011", "name": "X"}).json()["changes"][0]["id"]
+        self.assertEqual(self.post(f"/api/device-user-changes/{change_id}/cancel/", {}).status_code, 200)
+        self.assertEqual(self.client.get(f"/iclock/getrequest.aspx?SN={SN1}").content, b"OK")
+
+    @override_settings(ADMS_USER_COMMAND_STYLE="new")
+    def test_new_command_style(self):
+        self.client.force_login(self.admin)
+        self.post("/api/device-users/delete/", {"device_id": "all", "pin": "1011", "confirm_pin": "1011"})
+        self.assertEqual(DeviceCommand.objects.get().command, "DATA DELETE USERINFO PIN=1011")

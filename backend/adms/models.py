@@ -207,6 +207,19 @@ class DeviceUserChange(models.Model):
     )
     pin = models.CharField(max_length=100)
 
+    ACTION_CHOICES = [
+        ("UPDATE", "Add or edit"),
+        ("DELETE", "Delete"),
+    ]
+    action = models.CharField(
+        max_length=10,
+        choices=ACTION_CHOICES,
+        default="UPDATE",
+    )
+    old_privilege = models.CharField(max_length=30, blank=True)
+    new_privilege = models.CharField(max_length=30, blank=True)
+    password_changed = models.BooleanField(default=False)
+
     old_name = models.CharField(max_length=200, blank=True)
     old_card_number = models.CharField(max_length=100, blank=True)
     new_name = models.CharField(max_length=200, blank=True)

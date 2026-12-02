@@ -253,3 +253,48 @@ docker compose exec -T db pg_restore -U biometric_admin -d biometric_db --clean 
   `{"command": "INFO" | "CHECK" | "DATA QUERY USERINFO"}`.
 * Online means the device polled in the last 2 minutes (`ADMS_ONLINE_MINUTES`).
 * All `ADMS_*` settings are listed in `.env.example`.
+
+## Managing device users from the portal
+
+Administrators can add, edit (name, privilege, card number, device
+password) and delete users on the devices from **Device Users**. HR and
+Viewer accounts only see the list and the change history.
+
+* Only devices in `ADMS_FULL_PROTOCOL_SERIALS` accept changes.
+* A change is queued and sent on the device's next check-in (about 30
+  seconds). The **Device User Changes** table shows *Waiting for device* →
+  *Sent* → *Done* or *Failed*. The user list only changes once the device
+  answers *Done*. A change that has not been sent yet can be cancelled.
+* Deleting asks you to type the PIN again. It removes the user and their
+  fingerprints from the device; attendance already received is kept.
+* Device passwords are sent to the device and then blanked out in the
+  database (`Passwd=***`). They are never shown in the portal.
+* Fingerprints and faces still have to be enrolled on the device itself.
+
+### First test on Device 1
+
+1. On Device 1, enrol a throw-away test user, e.g. PIN `9999`, name `Test`.
+2. In the portal, **Device Users → Refresh**. If `9999` is not listed yet,
+   open **Devices → Device 1** and press **CHECK**, wait a minute, refresh.
+3. **Edit** `9999`, change the name to `Test Edit`, save. Within a minute
+   the change should show **Done**, and the name on the device itself
+   (Menu → User Mgt) should be `Test Edit`.
+4. **Delete** `9999` (type the PIN to confirm). It should show **Done** and
+   disappear from the device.
+
+If step 3 shows **Failed**, the firmware wants the newer command format.
+Switch and try again:
+
+```bash
+cd /opt/wisilica-biometric
+echo 'ADMS_USER_COMMAND_STYLE=new' >> .env
+docker compose up -d backend
+```
+
+To see exactly what the device answered:
+
+```bash
+docker compose exec -T db psql -U biometric_admin -d biometric_db -c \
+"SELECT id, command, status, return_code, sent_at, completed_at
+ FROM adms_devicecommand ORDER BY id DESC LIMIT 10;"
+```

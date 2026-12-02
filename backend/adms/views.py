@@ -16,8 +16,10 @@ from .models import (
     DeviceRequestLog,
     AttendancePunch,
     DeviceUser,
+    DeviceUserChange,
     EmployeePinMapping,
 )
+from .device_users import apply_command_result, redact_command
 from .userinfo import save_userinfo
 
 logger = logging.getLogger(__name__)
@@ -159,10 +161,17 @@ def _handle_getrequest(request, device, serial):
     now = timezone.now()
     for command in pending:
         command.device_command_id = command.device_command_id or command.id
+        lines.append(f"C:{command.device_command_id}:{command.command}")
         command.status = "SENT"
         command.sent_at = now
-        command.save(update_fields=["device_command_id", "status", "sent_at"])
-        lines.append(f"C:{command.device_command_id}:{command.command}")
+        # Device passwords are only kept until the command is sent.
+        command.command = redact_command(command.command)
+        command.save(
+            update_fields=["device_command_id", "status", "sent_at", "command"]
+        )
+        DeviceUserChange.objects.filter(command=command, status="PENDING").update(
+            status="SENT", updated_at=now
+        )
 
     return _text("\n".join(lines) + "\n")
 
@@ -182,6 +191,7 @@ def _handle_devicecmd(request, device, body):
         command.status = "SUCCESS" if result["return"] == "0" else "FAILED"
         command.completed_at = now
         command.save(update_fields=["return_code", "status", "completed_at"])
+        apply_command_result(command)
 
     return _text("OK")
 
@@ -403,7 +413,7 @@ def device_detail_api(request, device_id):
     commands = [
         {
             "id": command.id,
-            "command": command.command,
+            "command": redact_command(command.command),
             "status": command.status,
             "return_code": command.return_code,
             "created_at": _iso(command.created_at),

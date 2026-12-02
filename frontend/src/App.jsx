@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import './App.css'
 import ReportsPage from './ReportsPage'
 import EmployeeCodesEditor from './EmployeeCodesEditor'
+import { DeviceUserChanges, DeviceUserForm, privilegeLabel } from './DeviceUserAdmin'
 
 function App() {
   const [page, setPage] = useState('dashboard')
@@ -19,6 +20,8 @@ function App() {
   const [detailError, setDetailError] = useState('')
   const [commandBusy, setCommandBusy] = useState(false)
   const [commandMessage, setCommandMessage] = useState('')
+  const [userAction, setUserAction] = useState(null)
+  const [changesKey, setChangesKey] = useState(0)
 
   const [deviceUsers, setDeviceUsers] = useState([])
   const [usersLoading, setUsersLoading] = useState(false)
@@ -890,7 +893,7 @@ function App() {
                 <h2>Device Users</h2>
                 <p>Users registered on Door 1 and Door 2 biometric terminals.</p>
               </div>
-              <span className="standalone">READ ONLY</span>
+              <span className="standalone">{user.role === 'Administrator' ? 'ADMINISTRATOR' : 'READ ONLY'}</span>
             </section>
 
             <section className="section">
@@ -899,9 +902,16 @@ function App() {
                   <h2>Registered Device Users</h2>
                   <p>{deviceUsers.length} records currently displayed</p>
                 </div>
-                <button className="refresh-button" onClick={loadDeviceUsers} disabled={usersLoading}>
-                  {usersLoading ? 'Refreshing...' : '↻ Refresh'}
-                </button>
+                <div className="quick-ranges">
+                  {user.role === 'Administrator' && (
+                    <button className="primary-button" onClick={() => setUserAction({ mode: 'add' })}>
+                      + Add user
+                    </button>
+                  )}
+                  <button className="refresh-button" onClick={loadDeviceUsers} disabled={usersLoading}>
+                    {usersLoading ? 'Refreshing...' : '↻ Refresh'}
+                  </button>
+                </div>
               </div>
 
               <div className="device-toolbar">
@@ -931,6 +941,7 @@ function App() {
                       <th>CARD NUMBER</th>
                       <th>PRIVILEGE</th>
                       <th>LAST SEEN</th>
+                      {user.role === 'Administrator' && <th></th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -946,15 +957,41 @@ function App() {
                         <td>{item.pin}</td>
                         <td>{item.name || '—'}</td>
                         <td>{item.card_number || '—'}</td>
-                        <td>{item.privilege || '—'}</td>
+                        <td>{privilegeLabel(item.privilege)}</td>
                         <td>{formatDate(item.last_seen_on_device)}</td>
+                        {user.role === 'Administrator' && (
+                          <td className="row-actions">
+                            <button className="refresh-button small-button" onClick={() => setUserAction({ mode: 'edit', user: item })}>Edit</button>
+                            <button className="refresh-button small-button danger-outline" onClick={() => setUserAction({ mode: 'delete', user: item })}>Delete</button>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              <p className="page-note">Maximum 500 records per request. Changes to device users are not enabled.</p>
+              <p className="page-note">
+                Maximum 500 records per request.
+                {user.role === 'Administrator'
+                  ? ' Edits and deletes are sent to the device on its next check-in; the list updates when the device confirms.'
+                  : ' Only Administrators can change device users.'}
+              </p>
             </section>
+
+            <DeviceUserChanges
+              csrfToken={csrfToken}
+              isAdmin={user.role === 'Administrator'}
+              refreshKey={changesKey}
+              onApplied={loadDeviceUsers}
+            />
+
+            <DeviceUserForm
+              action={userAction}
+              devices={devices.filter(device => device.full_protocol)}
+              csrfToken={csrfToken}
+              onClose={() => setUserAction(null)}
+              onQueued={() => setChangesKey(key => key + 1)}
+            />
           </>
         )}
 
