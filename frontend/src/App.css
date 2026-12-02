@@ -517,3 +517,10 @@ footer { display: flex; justify-content: space-between; color: #9aa3b2; font-siz
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .danger-text { background: #fdecec; color: #8a2424; border-radius: 8px; padding: 10px 12px; font-size: 12px; margin: 0; }
 .change-note { font-size: 10px; color: #c03535; margin-top: 4px; }
+
+.warning-text { background: #fff4e0; color: #7a4a0c; border-radius: 8px; padding: 10px 12px; font-size: 12px; line-height: 1.5; }
+.modal-card .inline-check { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: #7a4a0c; }
+.modal-card .inline-check input { width: auto; }
+.bulk-list { max-height: 180px; overflow-y: auto; border: 1px solid #edf0f5; border-radius: 8px; padding: 8px 10px; font-size: 12px; display: grid; gap: 4px; }
+.bulk-list span { color: #929bad; }
+.change-note.neutral { color: #64748b; white-space: normal; max-width: 320px; }

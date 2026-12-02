@@ -22,6 +22,7 @@ function App() {
   const [commandMessage, setCommandMessage] = useState('')
   const [userAction, setUserAction] = useState(null)
   const [changesKey, setChangesKey] = useState(0)
+  const [selectedUsers, setSelectedUsers] = useState({})
 
   const [deviceUsers, setDeviceUsers] = useState([])
   const [usersLoading, setUsersLoading] = useState(false)
@@ -904,9 +905,18 @@ function App() {
                 </div>
                 <div className="quick-ranges">
                   {user.role === 'Administrator' && (
-                    <button className="primary-button" onClick={() => setUserAction({ mode: 'add' })}>
-                      + Add user
-                    </button>
+                    <>
+                      <button
+                        className="danger-button"
+                        disabled={Object.keys(selectedUsers).length === 0}
+                        onClick={() => setUserAction({ mode: 'bulk-delete', users: Object.values(selectedUsers) })}
+                      >
+                        Delete selected ({Object.keys(selectedUsers).length})
+                      </button>
+                      <button className="primary-button" onClick={() => setUserAction({ mode: 'add' })}>
+                        + Add user
+                      </button>
+                    </>
                   )}
                   <button className="refresh-button" onClick={loadDeviceUsers} disabled={usersLoading}>
                     {usersLoading ? 'Refreshing...' : '↻ Refresh'}
@@ -935,6 +945,20 @@ function App() {
                 <table>
                   <thead>
                     <tr>
+                      {user.role === 'Administrator' && (
+                        <th>
+                          <input
+                            type="checkbox"
+                            aria-label="Select all"
+                            checked={deviceUsers.length > 0 && deviceUsers.every(item => selectedUsers[item.id])}
+                            onChange={e => {
+                              const next = {}
+                              if (e.target.checked) deviceUsers.forEach(item => { next[item.id] = item })
+                              setSelectedUsers(next)
+                            }}
+                          />
+                        </th>
+                      )}
                       <th>DEVICE</th>
                       <th>PIN</th>
                       <th>NAME</th>
@@ -946,13 +970,28 @@ function App() {
                   </thead>
                   <tbody>
                     {usersLoading && deviceUsers.length === 0 && (
-                      <tr><td colSpan="6">Loading device users...</td></tr>
+                      <tr><td colSpan="8">Loading device users...</td></tr>
                     )}
                     {!usersLoading && !usersError && deviceUsers.length === 0 && (
-                      <tr><td colSpan="6">No device users found.</td></tr>
+                      <tr><td colSpan="8">No device users found.</td></tr>
                     )}
                     {deviceUsers.map(item => (
                       <tr key={item.id}>
+                        {user.role === 'Administrator' && (
+                          <td>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${item.pin}`}
+                              checked={!!selectedUsers[item.id]}
+                              onChange={e => {
+                                const next = { ...selectedUsers }
+                                if (e.target.checked) next[item.id] = item
+                                else delete next[item.id]
+                                setSelectedUsers(next)
+                              }}
+                            />
+                          </td>
+                        )}
                         <td><strong>{item.device_name}</strong></td>
                         <td>{item.pin}</td>
                         <td>{item.name || '—'}</td>
@@ -990,7 +1029,7 @@ function App() {
               devices={devices.filter(device => device.full_protocol)}
               csrfToken={csrfToken}
               onClose={() => setUserAction(null)}
-              onQueued={() => setChangesKey(key => key + 1)}
+              onQueued={() => { setChangesKey(key => key + 1); setSelectedUsers({}) }}
             />
           </>
         )}

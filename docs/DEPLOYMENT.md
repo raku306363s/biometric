@@ -270,6 +270,19 @@ Viewer accounts only see the list and the change history.
 * Device passwords are sent to the device and then blanked out in the
   database (`Passwd=***`). They are never shown in the portal.
 * Fingerprints and faces still have to be enrolled on the device itself.
+* **Bulk delete:** tick users and press **Delete selected**. You must type
+  `DELETE <number>` (for example `DELETE 5`) to confirm.
+* **Changing a PIN:** edit the user and type the new PIN. The device cannot
+  rename a PIN, so the portal (1) creates the user under the new PIN,
+  (2) copies any fingerprints the server holds for the old PIN, and
+  (3) deletes the old PIN, each step only after the previous one succeeded.
+  If step 1 fails nothing changes. Once step 1 succeeds, past attendance and
+  the employee code move to the new PIN.
+* The server only holds fingerprints that were **enrolled after this update**
+  (the device uploads new enrolments). For anyone enrolled earlier, the
+  person must put their finger on the device again after a PIN change. In
+  that case untick *Remove old PIN* so the old PIN keeps working until they
+  re-enrol, then delete it.
 
 ### First test on Device 1
 

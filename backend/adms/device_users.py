@@ -24,7 +24,15 @@ from django.db import transaction
 from django.http import JsonResponse
 from django.utils import timezone
 
-from .models import BiometricDevice, DeviceCommand, DeviceUser, DeviceUserChange
+from .models import (
+    AttendancePunch,
+    BiometricDevice,
+    DeviceCommand,
+    DeviceUser,
+    DeviceUserChange,
+    EmployeePinMapping,
+    FingerprintTemplate,
+)
 
 PRIVILEGES = {
     "0": "User",
@@ -105,8 +113,20 @@ def build_delete_command(pin, style=None):
     return f"DATA DELETE USERINFO PIN={pin}"
 
 
+def build_fingerprint_command(pin, template, style=None):
+    style = style or command_style()
+    fields = (
+        f"PIN={pin}\tFID={template.finger_id}\tSize={template.size}"
+        f"\tValid={template.valid}\tTMP={template.template}"
+    )
+    if style == "legacy":
+        return f"DATA FP {fields}"
+    return f"DATA UPDATE FINGERTMP {fields}"
+
+
 def redact_command(text):
-    return re.sub(r"Passwd=[^\t]*", "Passwd=***", text)
+    text = re.sub(r"Passwd=[^\t]*", "Passwd=***", text)
+    return re.sub(r"TMP=[^\t]*", "TMP=…", text)
 
 
 def _target_devices(device_id, pin=None):
@@ -149,6 +169,7 @@ def _change_payload(change):
         "device_name": change.device.name,
         "pin": change.pin,
         "action": change.action,
+        "new_pin": change.new_pin,
         "old_name": change.old_name,
         "new_name": change.new_name,
         "old_card_number": change.old_card_number,
@@ -207,25 +228,62 @@ def queue_delete(device, pin, requested_by):
     )
 
 
+def _release_followups(command):
+    followups = DeviceCommand.objects.filter(parent=command, status="WAITING")
+    if command.status == "SUCCESS":
+        followups.update(status="PENDING")
+    else:
+        followups.update(status="FAILED", return_code="skipped")
+        for followup in DeviceCommand.objects.filter(parent=command, return_code="skipped"):
+            _release_followups(followup)
+
+
+def relink_pin(device, old_pin, new_pin):
+    """Move past attendance and the employee code from old_pin to new_pin."""
+    punches = AttendancePunch.objects.filter(device=device, employee_pin=old_pin).update(
+        employee_pin=new_pin
+    )
+    mapping = EmployeePinMapping.objects.filter(device=device, device_pin=old_pin).first()
+    if mapping and not EmployeePinMapping.objects.filter(
+        device=device, device_pin=new_pin
+    ).exists():
+        mapping.device_pin = new_pin
+        mapping.notes = (mapping.notes + f" · PIN changed from {old_pin}").strip(" ·")
+        mapping.save(update_fields=["device_pin", "notes"])
+    FingerprintTemplate.objects.filter(device=device, pin=old_pin).exclude(
+        finger_id__in=FingerprintTemplate.objects.filter(
+            device=device, pin=new_pin
+        ).values("finger_id")
+    ).update(pin=new_pin)
+    return punches
+
+
 def apply_command_result(command):
     """Called when a device reports the result of a command."""
+    _release_followups(command)
+
     change = getattr(command, "user_change", None)
     if change is None:
+        _apply_followup_result(command)
         return
 
     if command.status != "SUCCESS":
         change.status = "FAILED"
         change.result_message = f"Device returned {command.return_code or 'an error'}"
+        if change.action == "PIN":
+            change.result_message += ". Nothing was changed; the old PIN still works."
         change.save(update_fields=["status", "result_message", "updated_at"])
         return
 
     if change.action == "DELETE":
         DeviceUser.objects.filter(device=change.device, pin=change.pin).delete()
+        FingerprintTemplate.objects.filter(device=change.device, pin=change.pin).delete()
         change.result_message = "Deleted from the device"
     else:
+        target_pin = change.new_pin if change.action == "PIN" else change.pin
         DeviceUser.objects.update_or_create(
             device=change.device,
-            pin=change.pin,
+            pin=target_pin,
             defaults={
                 "name": change.new_name,
                 "card_number": change.new_card_number,
@@ -234,10 +292,50 @@ def apply_command_result(command):
             },
         )
         change.result_message = "Saved on the device"
+        if change.action == "PIN":
+            moved = relink_pin(change.device, change.pin, change.new_pin)
+            change.result_message = (
+                f"New PIN {change.new_pin} saved; {moved} past punches moved to it"
+            )
+            if DeviceCommand.objects.filter(parent=command).exists():
+                change.result_message += f". Removing old PIN {change.pin}…"
 
     change.status = "ACKNOWLEDGED"
     change.verified_at = timezone.now()
     change.save(update_fields=["status", "result_message", "verified_at", "updated_at"])
+
+
+def _root_change(command):
+    seen = 0
+    while command.parent_id and seen < 50:
+        command = command.parent
+        seen += 1
+    return getattr(command, "user_change", None)
+
+
+def _apply_followup_result(command):
+    """Results of fingerprint copies and the old-PIN delete of a PIN change."""
+    change = _root_change(command)
+    if change is None or change.action != "PIN":
+        return
+
+    text = command.command
+    if "DEL_USER" in text or "DELETE USERINFO" in text:
+        if command.status == "SUCCESS":
+            DeviceUser.objects.filter(device=change.device, pin=change.pin).delete()
+            note = f"Old PIN {change.pin} removed from the device"
+        else:
+            note = f"Old PIN {change.pin} could not be removed; delete it on the device"
+        message = change.result_message.replace(f". Removing old PIN {change.pin}…", "")
+        change.result_message = f"{message}. {note}"[:255]
+        change.save(update_fields=["result_message", "updated_at"])
+    elif command.status != "SUCCESS" and "could not be copied" not in change.result_message:
+        message = change.result_message.replace(f". Removing old PIN {change.pin}…", "")
+        change.result_message = (
+            f"{message}. A fingerprint could not be copied, so old PIN "
+            f"{change.pin} was kept on the device"
+        )[:255]
+        change.save(update_fields=["result_message", "updated_at"])
 
 
 # ---------------------------------------------------------------------------
@@ -280,35 +378,171 @@ def save_device_user(request):
 
 
 def delete_device_user(request):
-    """POST {"device_id": 1 | "all", "pin": "1011", "confirm_pin": "1011"}"""
+    """
+    One user:   {"device_id": 1 | "all", "pin": "1011", "confirm_pin": "1011"}
+    Many users: {"items": [{"device_id": 1, "pin": "1011"}, ...],
+                 "confirm": "DELETE 2"}
+    """
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
     data = _json(request)
     if data is None:
         return JsonResponse({"error": "Invalid request"}, status=400)
 
-    pin = str(data.get("pin", "")).strip()
-    if not PIN_RE.match(pin):
-        return JsonResponse({"error": "Invalid PIN."}, status=400)
-    if str(data.get("confirm_pin", "")).strip() != pin:
-        return JsonResponse(
-            {"error": "Type the PIN again to confirm the delete."}, status=400
-        )
+    from .views import uses_full_protocol
 
-    try:
-        devices = _target_devices(data.get("device_id"), pin=pin)
-        if not devices:
-            raise UserChangeError("No device enabled for commands holds this PIN.")
-        _check_enabled(devices)
-    except UserChangeError as exc:
-        return JsonResponse({"error": str(exc)}, status=400)
+    if "items" in data:
+        items = data.get("items")
+        if not isinstance(items, list) or not items or len(items) > 500:
+            return JsonResponse({"error": "Select between 1 and 500 users."}, status=400)
+        if str(data.get("confirm", "")).strip().upper() != f"DELETE {len(items)}":
+            return JsonResponse(
+                {"error": f"Type DELETE {len(items)} to confirm."}, status=400
+            )
+        targets = []
+        for item in items:
+            try:
+                device = BiometricDevice.objects.get(id=int(item["device_id"]))
+                pin = str(item["pin"]).strip()
+            except (KeyError, TypeError, ValueError, BiometricDevice.DoesNotExist):
+                return JsonResponse({"error": "Invalid selection."}, status=400)
+            if not PIN_RE.match(pin):
+                return JsonResponse({"error": f"Invalid PIN {pin}."}, status=400)
+            if not uses_full_protocol(device.serial_number):
+                return JsonResponse(
+                    {"error": f"Commands are not enabled for {device.name}."}, status=400
+                )
+            targets.append((device, pin))
+    else:
+        pin = str(data.get("pin", "")).strip()
+        if not PIN_RE.match(pin):
+            return JsonResponse({"error": "Invalid PIN."}, status=400)
+        if str(data.get("confirm_pin", "")).strip() != pin:
+            return JsonResponse(
+                {"error": "Type the PIN again to confirm the delete."}, status=400
+            )
+        try:
+            devices = _target_devices(data.get("device_id"), pin=pin)
+            if not devices:
+                raise UserChangeError("No device enabled for commands holds this PIN.")
+            _check_enabled(devices)
+        except UserChangeError as exc:
+            return JsonResponse({"error": str(exc)}, status=400)
+        targets = [(device, pin) for device in devices]
 
     with transaction.atomic():
-        changes = [queue_delete(device, pin, request.user) for device in devices]
+        changes = [queue_delete(device, pin, request.user) for device, pin in dict.fromkeys(targets)]
 
     return JsonResponse(
         {"changes": [_change_payload(change) for change in changes]}, status=201
     )
+
+
+def change_device_user_pin(request):
+    """
+    POST {"device_id": 1 | "all", "old_pin", "new_pin", "name", "privilege",
+          "card_number", "password", "delete_old": true}
+
+    The device cannot rename a PIN, so this:
+      1. creates the user under the new PIN,
+      2. copies the fingerprints the server holds for the old PIN,
+      3. deletes the old PIN (only if step 1 succeeded, and if delete_old).
+    Past attendance and the employee code move to the new PIN once step 1
+    succeeds.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    data = _json(request)
+    if data is None:
+        return JsonResponse({"error": "Invalid request"}, status=400)
+
+    old_pin = str(data.get("old_pin", "")).strip()
+    try:
+        user = validate_user({**data, "pin": data.get("new_pin", "")})
+        if not PIN_RE.match(old_pin):
+            raise UserChangeError("Invalid current PIN.")
+        if user["pin"] == old_pin:
+            raise UserChangeError("The new PIN is the same as the current one.")
+        devices = _target_devices(data.get("device_id"), pin=old_pin)
+        if not devices:
+            raise UserChangeError("No device enabled for commands holds this PIN.")
+        _check_enabled(devices)
+        taken = [
+            d.name for d in devices
+            if DeviceUser.objects.filter(device=d, pin=user["pin"]).exists()
+        ]
+        if taken:
+            raise UserChangeError(
+                f"PIN {user['pin']} is already used on {', '.join(taken)}."
+            )
+    except UserChangeError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+
+    delete_old = bool(data.get("delete_old", True))
+    changes = []
+    with transaction.atomic():
+        for device in devices:
+            existing = DeviceUser.objects.filter(device=device, pin=old_pin).first()
+            create = DeviceCommand.objects.create(
+                device=device, command=build_update_command(user)
+            )
+            previous = create
+            templates = list(
+                FingerprintTemplate.objects.filter(device=device, pin=old_pin)
+                .order_by("finger_id")
+            )
+            for template in templates:
+                previous = DeviceCommand.objects.create(
+                    device=device,
+                    command=build_fingerprint_command(user["pin"], template),
+                    status="WAITING",
+                    parent=previous,
+                )
+            if delete_old:
+                # Chained after the fingerprint copies so the old record
+                # stays until everything before it has succeeded.
+                DeviceCommand.objects.create(
+                    device=device,
+                    command=build_delete_command(old_pin),
+                    status="WAITING",
+                    parent=previous,
+                )
+            changes.append(DeviceUserChange.objects.create(
+                device=device,
+                device_user=existing,
+                pin=old_pin,
+                new_pin=user["pin"],
+                action="PIN",
+                old_name=existing.name if existing else "",
+                old_card_number=existing.card_number if existing else "",
+                old_privilege=existing.privilege if existing else "",
+                new_name=user["name"],
+                new_card_number=user["card_number"],
+                new_privilege=user["privilege"],
+                password_changed=bool(user["password"]),
+                requested_by=request.user,
+                command=create,
+                result_message=(
+                    f"{len(templates)} fingerprint(s) will be copied"
+                    if templates else
+                    "No fingerprints stored on the server: re-enrol on the device"
+                ),
+            ))
+
+    return JsonResponse(
+        {"changes": [_change_payload(change) for change in changes]}, status=201
+    )
+
+
+def fingerprint_counts_api(request):
+    """GET ?pin=... -> fingerprints stored on the server per device."""
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    pin = request.GET.get("pin", "").strip()
+    counts = {}
+    for device_id in FingerprintTemplate.objects.filter(pin=pin).values_list("device_id", flat=True):
+        counts[str(device_id)] = counts.get(str(device_id), 0) + 1
+    return JsonResponse({"pin": pin, "counts": counts})
 
 
 def device_user_changes_api(request):
@@ -353,6 +587,7 @@ def cancel_device_user_change(request, change_id):
         change.command.return_code = "cancelled"
         change.command.command = redact_command(change.command.command)
         change.command.save(update_fields=["status", "return_code", "command"])
+        _release_followups(change.command)
         change.status = "FAILED"
         change.result_message = f"Cancelled by {request.user.get_username()}"
         change.save(update_fields=["status", "result_message", "updated_at"])

@@ -20,7 +20,7 @@ from .models import (
     EmployeePinMapping,
 )
 from .device_users import apply_command_result, redact_command
-from .userinfo import save_userinfo
+from .userinfo import save_fingerprints, save_userinfo
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +125,7 @@ def _handle_cdata_post(request, device, serial, body):
 
     if table in ("OPERLOG", "USERINFO", "USER"):
         saved = save_userinfo(device, body)
+        save_fingerprints(device, body)
         if stamp:
             device.operlog_stamp = stamp
             device.save(update_fields=["operlog_stamp"])

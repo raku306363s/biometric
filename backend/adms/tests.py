@@ -404,3 +404,103 @@ class DeviceUserManagementTests(TestCase):
         self.client.force_login(self.admin)
         self.post("/api/device-users/delete/", {"device_id": "all", "pin": "1011", "confirm_pin": "1011"})
         self.assertEqual(DeviceCommand.objects.get().command, "DATA DELETE USERINFO PIN=1011")
+
+
+@override_settings(ADMS_FULL_PROTOCOL_SERIALS=[SN1])
+class BulkDeleteAndPinChangeTests(TestCase):
+    def setUp(self):
+        from .models import FingerprintTemplate
+
+        self.d1 = BiometricDevice.objects.create(name="Door 1", serial_number=SN1, ip_address="192.168.1.224")
+        for pin, name in [("1011", "Basil"), ("1012", "Anu"), ("1013", "Ravi")]:
+            DeviceUser.objects.create(device=self.d1, pin=pin, name=name, privilege="0")
+        EmployeePinMapping.objects.create(device=self.d1, device_pin="1011", employee_code="Intern1011", status="VERIFIED")
+        FingerprintTemplate.objects.create(device=self.d1, pin="1011", finger_id=6, size=10, template="QUJD")
+        self.client.post(
+            f"/iclock/cdata.aspx?SN={SN1}&table=ATTLOG&Stamp=9999",
+            data="1011\t2026-12-01 09:00:00\t5\t1\t0\t0\t0\t0\t0\n",
+            content_type="text/plain",
+        )
+        self.admin = User.objects.create_superuser("admin", password="pw-for-tests-only")
+        self.client.force_login(self.admin)
+
+    def post(self, url, data):
+        return self.client.post(url, data=data, content_type="application/json")
+
+    def poll(self):
+        body = self.client.get(f"/iclock/getrequest.aspx?SN={SN1}").content.decode()
+        return [line for line in body.splitlines() if line.startswith("C:")]
+
+    def ack(self, lines, code="0"):
+        result = "\n".join(f"ID={line.split(':')[1]}&Return={code}&CMD=DATA" for line in lines)
+        self.client.post(f"/iclock/devicecmd.aspx?SN={SN1}", data=result, content_type="text/plain")
+
+    def test_bulk_delete_needs_count_confirmation(self):
+        items = [{"device_id": self.d1.id, "pin": "1012"}, {"device_id": self.d1.id, "pin": "1013"}]
+        self.assertEqual(self.post("/api/device-users/delete/", {"items": items, "confirm": "DELETE"}).status_code, 400)
+        response = self.post("/api/device-users/delete/", {"items": items, "confirm": "delete 2"})
+        self.assertEqual(response.status_code, 201)
+        lines = self.poll()
+        self.assertEqual(len(lines), 2)
+        self.ack(lines)
+        self.assertEqual(set(DeviceUser.objects.values_list("pin", flat=True)), {"1011"})
+
+    def test_change_pin_full_sequence(self):
+        from .models import DeviceUserChange, FingerprintTemplate
+
+        response = self.post("/api/device-users/change-pin/", {
+            "device_id": self.d1.id, "old_pin": "1011", "new_pin": "WiINCDC300",
+            "name": "Basil", "privilege": "0", "card_number": "",
+        })
+        self.assertEqual(response.status_code, 201)
+
+        step1 = self.poll()  # only the new user goes first
+        self.assertEqual(len(step1), 1)
+        self.assertIn("DATA USER PIN=WiINCDC300", step1[0])
+        self.ack(step1)
+
+        # Past attendance, employee code and fingerprints moved to the new PIN.
+        self.assertEqual(AttendancePunch.objects.get().employee_pin, "WiINCDC300")
+        self.assertEqual(EmployeePinMapping.objects.get().device_pin, "WiINCDC300")
+        self.assertTrue(FingerprintTemplate.objects.filter(pin="WiINCDC300").exists())
+
+        step2 = self.poll()  # fingerprint copy
+        self.assertIn("DATA FP PIN=WiINCDC300\tFID=6", step2[0])
+        self.assertIn("TMP=QUJD", step2[0])
+        self.ack(step2)
+        self.assertNotIn("QUJD", DeviceCommand.objects.get(id=int(step2[0].split(":")[1])).command)
+
+        step3 = self.poll()  # old PIN removed last
+        self.assertEqual(step3[0].split(":", 2)[2], "DATA DEL_USER PIN=1011")
+        self.ack(step3)
+
+        self.assertFalse(DeviceUser.objects.filter(pin="1011").exists())
+        self.assertTrue(DeviceUser.objects.filter(pin="WiINCDC300").exists())
+        change = DeviceUserChange.objects.get()
+        self.assertIn("Old PIN 1011 removed", change.result_message)
+
+    def test_failed_new_pin_keeps_old_user(self):
+        self.post("/api/device-users/change-pin/", {"device_id": self.d1.id, "old_pin": "1011", "new_pin": "2011"})
+        self.ack(self.poll(), code="-1")
+        self.assertEqual(self.poll(), [])  # nothing else sent
+        self.assertTrue(DeviceUser.objects.filter(pin="1011").exists())
+        self.assertEqual(AttendancePunch.objects.get().employee_pin, "1011")
+        self.assertEqual(
+            DeviceCommand.objects.filter(return_code="skipped").count(), 2
+        )
+
+    def test_pin_already_used_is_refused(self):
+        response = self.post("/api/device-users/change-pin/", {"device_id": self.d1.id, "old_pin": "1011", "new_pin": "1012"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("already used", response.json()["error"])
+
+    def test_fingerprint_upload_is_stored_and_redacted(self):
+        from .models import FingerprintTemplate
+
+        self.client.post(
+            f"/iclock/cdata.aspx?SN={SN1}&table=OPERLOG&Stamp=2",
+            data="FP PIN=1012\tFID=1\tSize=4\tValid=1\tTMP=WFla\n",
+            content_type="text/plain",
+        )
+        self.assertEqual(FingerprintTemplate.objects.get(pin="1012").template, "WFla")
+        self.assertNotIn("WFla", DeviceRequestLog.objects.order_by("-id").first().raw_body)

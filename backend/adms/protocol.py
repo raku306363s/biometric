@@ -163,11 +163,11 @@ def parse_devicecmd_body(body):
     return results
 
 
-_SECRET_RE = re.compile(r"(?i)\b(Passwd|Password)=[^\t\r\n ]*")
+_SECRET_RE = re.compile(r"(?i)\b(Passwd|Password|TMP)=[^\t\r\n ]*")
 
 
 def redact(text):
-    """Remove device user passwords before a body is written to the log."""
+    """Remove passwords and fingerprint templates before a body is logged."""
     return _SECRET_RE.sub(lambda m: f"{m.group(1)}=***", text)
 
 

@@ -42,6 +42,8 @@ export function DeviceUserForm({ action, devices, csrfToken, onClose, onQueued }
   const [card, setCard] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPin, setConfirmPin] = useState('')
+  const [deleteOld, setDeleteOld] = useState(true)
+  const [fingerprints, setFingerprints] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -54,23 +56,53 @@ export function DeviceUserForm({ action, devices, csrfToken, onClose, onQueued }
     setCard(user?.card_number || '')
     setPassword('')
     setConfirmPin('')
+    setDeleteOld(true)
+    setFingerprints(null)
     setError('')
+    if (action.mode === 'edit' && user) {
+      fetch(`/api/device-users/fingerprints/?pin=${encodeURIComponent(user.pin)}`, { credentials: 'same-origin' })
+        .then(response => (response.ok ? response.json() : null))
+        .then(data => setFingerprints(data?.counts || {}))
+        .catch(() => setFingerprints({}))
+    }
   }, [action, user])
 
   if (!action) return null
 
   const isDelete = action.mode === 'delete'
+  const isBulkDelete = action.mode === 'bulk-delete'
+  const selectedUsers = action.users || []
+  const bulkPhrase = `DELETE ${selectedUsers.length}`
+  const pinChanged = action.mode === 'edit' && pin.trim() !== '' && pin.trim() !== user?.pin
+  const storedPrints = fingerprints
+    ? (deviceId === 'all'
+      ? Object.values(fingerprints).reduce((a, b) => a + b, 0)
+      : fingerprints[String(deviceId)] || 0)
+    : null
 
   const submit = async event => {
     event.preventDefault()
     setBusy(true)
     setError('')
     try {
-      const result = isDelete
-        ? await postJson('/api/device-users/delete/', { device_id: deviceId, pin, confirm_pin: confirmPin }, csrfToken)
-        : await postJson('/api/device-users/save/', {
+      let result
+      if (isBulkDelete) {
+        result = await postJson('/api/device-users/delete/', {
+          items: selectedUsers.map(u => ({ device_id: u.device_id, pin: u.pin })),
+          confirm: confirmPin,
+        }, csrfToken)
+      } else if (isDelete) {
+        result = await postJson('/api/device-users/delete/', { device_id: deviceId, pin, confirm_pin: confirmPin }, csrfToken)
+      } else if (pinChanged) {
+        result = await postJson('/api/device-users/change-pin/', {
+          device_id: deviceId, old_pin: user.pin, new_pin: pin.trim(), name, privilege,
+          card_number: card, password, delete_old: deleteOld,
+        }, csrfToken)
+      } else {
+        result = await postJson('/api/device-users/save/', {
           device_id: deviceId, pin, name, privilege, card_number: card, password,
         }, csrfToken)
+      }
       onQueued?.(result.changes || [])
       onClose()
     } catch (err) {
@@ -80,14 +112,34 @@ export function DeviceUserForm({ action, devices, csrfToken, onClose, onQueued }
     }
   }
 
-  const title = { add: 'Add user to device', edit: `Edit user ${pin}`, delete: `Delete user ${pin}` }[action.mode]
+  const title = {
+    add: 'Add user to device',
+    edit: `Edit user ${user?.pin || pin}`,
+    delete: `Delete user ${pin}`,
+    'bulk-delete': `Delete ${selectedUsers.length} users`,
+  }[action.mode]
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <form className="modal-card" onClick={e => e.stopPropagation()} onSubmit={submit}>
         <h2>{title}</h2>
 
-        {isDelete ? (
+        {isBulkDelete ? (
+          <>
+            <p className="danger-text">
+              These users and their fingerprints will be removed from the devices listed. Attendance already
+              received is kept. They would have to enrol again on the device to come back.
+            </p>
+            <div className="bulk-list">
+              {selectedUsers.map(u => (
+                <div key={`${u.device_id}-${u.pin}`}><strong>{u.pin}</strong> {u.name || ''} <span>· {u.device_name}</span></div>
+              ))}
+            </div>
+            <label><span>Type <strong>{bulkPhrase}</strong> to confirm</span>
+              <input value={confirmPin} onChange={e => setConfirmPin(e.target.value)} autoFocus />
+            </label>
+          </>
+        ) : isDelete ? (
           <>
             <p className="danger-text">
               This removes <strong>{user?.name || pin}</strong> (PIN {pin}) and their fingerprints from the device.
@@ -112,8 +164,25 @@ export function DeviceUserForm({ action, devices, csrfToken, onClose, onQueued }
               </select>
             </label>
             <label>PIN
-              <input value={pin} onChange={e => setPin(e.target.value)} disabled={action.mode === 'edit'} maxLength={24} required />
+              <input value={pin} onChange={e => setPin(e.target.value)} maxLength={24} required />
             </label>
+            {pinChanged && (
+              <div className="warning-text">
+                <strong>Changing PIN {user.pin} → {pin.trim()}.</strong> The device cannot rename a PIN, so the portal
+                creates the user under the new PIN{deleteOld ? ` and then removes ${user.pin}` : ''}. Past attendance and
+                the employee code move to the new PIN.
+                <br />
+                {storedPrints === null
+                  ? 'Checking stored fingerprints…'
+                  : storedPrints > 0
+                    ? `${storedPrints} fingerprint(s) stored on the server will be copied to the new PIN.`
+                    : 'The server has no copy of this person’s fingerprints, so they must re-enrol their finger on the device after the change. Untick the box below to keep the old PIN working until they do.'}
+                <label className="inline-check">
+                  <input type="checkbox" checked={deleteOld} onChange={e => setDeleteOld(e.target.checked)} />
+                  Remove old PIN {user.pin} once the new PIN is saved
+                </label>
+              </div>
+            )}
             <label>Name
               <input value={name} onChange={e => setName(e.target.value)} maxLength={24} />
             </label>
@@ -148,10 +217,10 @@ export function DeviceUserForm({ action, devices, csrfToken, onClose, onQueued }
           <button type="button" className="refresh-button" onClick={onClose}>Cancel</button>
           <button
             type="submit"
-            className={isDelete ? 'danger-button' : 'primary-button'}
-            disabled={busy || (isDelete && confirmPin !== pin)}
+            className={isDelete || isBulkDelete ? 'danger-button' : 'primary-button'}
+            disabled={busy || (isDelete && confirmPin !== pin) || (isBulkDelete && confirmPin.trim().toUpperCase() !== bulkPhrase)}
           >
-            {busy ? 'Sending...' : isDelete ? 'Delete from device' : 'Save to device'}
+            {busy ? 'Sending...' : isBulkDelete ? `Delete ${selectedUsers.length} users` : isDelete ? 'Delete from device' : pinChanged ? 'Change PIN' : 'Save to device'}
           </button>
         </div>
         <p className="page-note">The change is sent the next time the device checks in (about 30 seconds).</p>
@@ -198,6 +267,7 @@ export function DeviceUserChanges({ csrfToken, isAdmin, refreshKey, onApplied })
 
   const describe = change => {
     if (change.action === 'DELETE') return `Delete ${change.old_name || ''}`.trim()
+    if (change.action === 'PIN') return `PIN ${change.pin} → ${change.new_pin}${change.new_name ? ` (${change.new_name})` : ''}`
     const parts = []
     if (!change.old_name && !change.old_card_number && !change.old_privilege) parts.push('Add')
     if (change.old_name !== change.new_name) parts.push(`Name: ${change.old_name || '—'} → ${change.new_name || '—'}`)
@@ -235,8 +305,8 @@ export function DeviceUserChanges({ csrfToken, isAdmin, refreshKey, onApplied })
                   <span className={`attendance-status ${{ ACKNOWLEDGED: 'present', FAILED: 'absent' }[change.status] || 'single'}`}>
                     {STATUS_TEXT[change.status] || change.status}
                   </span>
-                  {change.status === 'FAILED' && change.result_message && (
-                    <div className="change-note">{change.result_message}</div>
+                  {change.result_message && (change.status === 'FAILED' || change.action === 'PIN') && (
+                    <div className={`change-note ${change.status === 'FAILED' ? '' : 'neutral'}`}>{change.result_message}</div>
                   )}
                 </td>
                 <td>

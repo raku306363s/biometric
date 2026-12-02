@@ -55,6 +55,16 @@ urlpatterns = [
         name="delete_device_user",
     ),
     path(
+        "api/device-users/change-pin/",
+        ADMIN_ONLY(device_users.change_device_user_pin),
+        name="change_device_user_pin",
+    ),
+    path(
+        "api/device-users/fingerprints/",
+        ADMIN_ONLY(device_users.fingerprint_counts_api),
+        name="fingerprint_counts_api",
+    ),
+    path(
         "api/device-user-changes/",
         ANY_ROLE(device_users.device_user_changes_api),
         name="device_user_changes_api",
