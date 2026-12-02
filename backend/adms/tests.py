@@ -54,6 +54,8 @@ class ProtocolTests(TestCase):
         )
 
 
+# Tests must not depend on ADMS_FULL_PROTOCOL_SERIALS in the server's .env.
+@override_settings(ADMS_FULL_PROTOCOL_SERIALS=[])
 class ReceiverTests(TestCase):
     def setUp(self):
         self.device = BiometricDevice.objects.create(
@@ -160,6 +162,7 @@ class ReceiverTests(TestCase):
         self.assertNotIn("4321", DeviceRequestLog.objects.get().raw_body)
 
 
+@override_settings(ADMS_FULL_PROTOCOL_SERIALS=[])
 class ReportTests(TestCase):
     def setUp(self):
         self.device = BiometricDevice.objects.create(
