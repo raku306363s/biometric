@@ -40,7 +40,7 @@ ls -lh backups/ | tail -3
 cd /opt/wisilica-biometric
 git status --short          # should print nothing
 git fetch origin
-git checkout <branch-name-from-the-pull-request>
+git checkout claude/attendance-reports-and-handshake
 git log --oneline -3
 ```
 
