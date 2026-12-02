@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import './App.css'
+import ReportsPage from './ReportsPage'
+import AttendancePage from './AttendancePage'
+import EmployeeCodesEditor from './EmployeeCodesEditor'
+import { DeviceUserChanges, DeviceUserForm, privilegeLabel } from './DeviceUserAdmin'
 
 function App() {
   const [page, setPage] = useState('dashboard')
@@ -15,6 +19,11 @@ function App() {
   const [detailData, setDetailData] = useState(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
+  const [commandBusy, setCommandBusy] = useState(false)
+  const [commandMessage, setCommandMessage] = useState('')
+  const [userAction, setUserAction] = useState(null)
+  const [changesKey, setChangesKey] = useState(0)
+  const [selectedUsers, setSelectedUsers] = useState({})
 
   const [deviceUsers, setDeviceUsers] = useState([])
   const [usersLoading, setUsersLoading] = useState(false)
@@ -254,6 +263,30 @@ function App() {
     loadEmployeeMappings()
   }, [page, user, loadEmployeeMappings])
 
+  const queueCommand = async (deviceId, command) => {
+    setCommandBusy(true)
+    setCommandMessage('')
+    try {
+      const response = await fetch(`/api/devices/${deviceId}/commands/`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': csrfToken,
+        },
+        body: JSON.stringify({ command }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+      setCommandMessage(`${command} queued. It will be sent on the next device poll.`)
+      loadDeviceDetail(deviceId)
+    } catch (err) {
+      setCommandMessage(err.message || 'Unable to queue command')
+    } finally {
+      setCommandBusy(false)
+    }
+  }
+
   const stats = dashboard?.statistics
   const devices = dashboard?.devices || []
   const punches = dashboard?.recent_attendance || []
@@ -359,6 +392,9 @@ function App() {
           <button className={page === 'dashboard' ? 'active' : ''} onClick={() => navigate('dashboard')}>
             ▦ <span>Dashboard</span>
           </button>
+          <button className={page === 'attendance' ? 'active' : ''} onClick={() => navigate('attendance')}>
+            ◷ <span>Attendance</span>
+          </button>
           <button className={page === 'devices' ? 'active' : ''} onClick={() => navigate('devices')}>
             ▣ <span>Devices</span>
           </button>
@@ -372,8 +408,8 @@ function App() {
               </button>
             </>
           )}
-          {(user.role === 'Administrator' || user.role === 'HR' || user.role === 'Viewer') && (
-            <button className="nav-disabled" title="Coming soon">
+          {['Administrator', 'HR', 'Viewer'].includes(user.role) && (
+            <button className={page === 'reports' ? 'active' : ''} onClick={() => navigate('reports')}>
               ▤ <span>Reports</span>
             </button>
           )}
@@ -396,6 +432,8 @@ function App() {
                 'device-detail': 'Devices / Device Details',
                 'device-users': 'Device Users',
                 'employee-mappings': 'Employee Mapping',
+                reports: 'Attendance Reports',
+                attendance: 'Attendance',
               }[page] || 'Overview'}
             </div>
             <h1>{{
@@ -404,6 +442,8 @@ function App() {
               'device-detail': 'Device Details',
               'device-users': 'Device Users',
               'employee-mappings': 'Employee Mapping',
+              reports: 'Attendance Reports',
+              attendance: 'Attendance',
             }[page] || 'Dashboard'}</h1>
           </div>
           <div className="profile">
@@ -467,11 +507,13 @@ function App() {
                 <div className="stat-note">Records stored in database</div>
               </div>
 
-              <div className="stat-card">
+              <div className="stat-card clickable-device" onClick={() => navigate('attendance')}>
                 <span className="stat-icon orange">♙</span>
-                <div className="stat-label">Unique Employee PINs</div>
-                <div className="stat-value">{loading ? '—' : stats?.unique_employee_pins ?? 0}</div>
-                <div className="stat-note">Awaiting employee mapping</div>
+                <div className="stat-label">Present Today</div>
+                <div className="stat-value">{loading ? '—' : stats?.present_today ?? 0}</div>
+                <div className="stat-note">
+                  {loading ? 'Loading...' : `${stats?.punches_today ?? 0} punches today · ${stats?.unique_employee_pins ?? 0} PINs seen overall`}
+                </div>
               </div>
             </section>
 
@@ -506,6 +548,7 @@ function App() {
                     <div className="device-detail"><span>IP Address</span><strong>{device.ip_address}</strong></div>
                     <div className="device-detail"><span>Port</span><strong>{device.port}</strong></div>
                     <div className="device-detail"><span>Last communication</span><strong>{formatDate(device.last_seen)}</strong></div>
+                    <div className="device-detail"><span>Last attendance upload</span><strong>{formatDate(device.last_attlog_at)}</strong></div>
                     <div className="device-note">{device.is_active ? 'Device active' : 'Device deactivated'}</div>
                     <button className="manage-link" onClick={() => navigate('devices')}>Manage device →</button>
                   </article>
@@ -626,8 +669,15 @@ function App() {
                     <div className="device-detail"><span>IP Address</span><strong>{device.ip_address}</strong></div>
                     <div className="device-detail"><span>Communication port</span><strong>{device.port}</strong></div>
                     <div className="device-detail"><span>Last communication</span><strong>{formatDate(device.last_seen)}</strong></div>
+                    <div className="device-detail"><span>Last attendance upload</span><strong>{formatDate(device.last_attlog_at)}</strong></div>
+                    <div className="device-detail"><span>Firmware</span><strong>{device.firmware_version || '—'}</strong></div>
+                    <div className="device-detail"><span>Users / fingerprints / logs</span><strong>{device.user_count ?? '—'} / {device.fingerprint_count ?? '—'} / {device.attendance_count ?? '—'}</strong></div>
                     <div className="device-detail"><span>Registered on</span><strong>{formatDate(device.created_at)}</strong></div>
-                    <div className="device-note">{device.is_active ? 'Active device' : 'Deactivated device'}</div>
+                    <div className="device-note">
+                      {device.is_active ? 'Active device' : 'Deactivated device'}
+                      {' · '}
+                      {device.full_protocol ? 'Full protocol enabled' : 'Basic mode (attendance only)'}
+                    </div>
                   </article>
                 ))}
               </div>
@@ -734,6 +784,79 @@ function App() {
                       <span>Registered on</span>
                       <strong>{formatDate(detailData.device.created_at)}</strong>
                     </div>
+                    <div className="detail-row">
+                      <span>Last attendance upload</span>
+                      <strong>{formatDate(detailData.device.last_attlog_at)}</strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Firmware (Push service)</span>
+                      <strong>{detailData.device.firmware_version || 'Not reported yet'}</strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Users / fingerprints / attendance logs on device</span>
+                      <strong>
+                        {detailData.device.user_count ?? '—'} / {detailData.device.fingerprint_count ?? '—'} / {detailData.device.attendance_count ?? '—'}
+                      </strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Counts reported</span>
+                      <strong>{formatDate(detailData.device.info_updated_at)}</strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Protocol mode</span>
+                      <strong>{detailData.device.full_protocol ? 'Full (options and commands)' : 'Basic (attendance only)'}</strong>
+                    </div>
+                    <div className="detail-row">
+                      <span>Last registration handshake</span>
+                      <strong>{formatDate(detailData.device.registered_at)}</strong>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="section">
+                  <div className="section-heading">
+                    <div>
+                      <h2>Device Commands</h2>
+                      <p>Commands are delivered the next time the device polls the server</p>
+                    </div>
+                  </div>
+                  {user.role === 'Administrator' && detailData.device.full_protocol && (
+                    <div className="command-buttons">
+                      {Object.entries(detailData.allowed_commands || {}).map(([command, description]) => (
+                        <button
+                          key={command}
+                          className="refresh-button"
+                          title={description}
+                          disabled={commandBusy}
+                          onClick={() => queueCommand(detailData.device.id, command)}
+                        >
+                          {command}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {commandMessage && <p className="page-note">{commandMessage}</p>}
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr><th>COMMAND</th><th>STATUS</th><th>RETURN</th><th>QUEUED</th><th>SENT</th><th>COMPLETED</th></tr>
+                      </thead>
+                      <tbody>
+                        {(detailData.commands || []).map(command => (
+                          <tr key={command.id}>
+                            <td><strong>{command.command}</strong></td>
+                            <td>{command.status}</td>
+                            <td>{command.return_code || '—'}</td>
+                            <td>{formatDate(command.created_at)}</td>
+                            <td>{command.sent_at ? formatDate(command.sent_at) : '—'}</td>
+                            <td>{command.completed_at ? formatDate(command.completed_at) : '—'}</td>
+                          </tr>
+                        ))}
+                        {(detailData.commands || []).length === 0 && (
+                          <tr><td colSpan="6">No commands sent to this device.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
                   </div>
                 </section>
 
@@ -777,7 +900,7 @@ function App() {
                 <h2>Device Users</h2>
                 <p>Users registered on Door 1 and Door 2 biometric terminals.</p>
               </div>
-              <span className="standalone">READ ONLY</span>
+              <span className="standalone">{user.role === 'Administrator' ? 'ADMINISTRATOR' : 'READ ONLY'}</span>
             </section>
 
             <section className="section">
@@ -786,9 +909,25 @@ function App() {
                   <h2>Registered Device Users</h2>
                   <p>{deviceUsers.length} records currently displayed</p>
                 </div>
-                <button className="refresh-button" onClick={loadDeviceUsers} disabled={usersLoading}>
-                  {usersLoading ? 'Refreshing...' : '↻ Refresh'}
-                </button>
+                <div className="quick-ranges">
+                  {user.role === 'Administrator' && (
+                    <>
+                      <button
+                        className="danger-button"
+                        disabled={Object.keys(selectedUsers).length === 0}
+                        onClick={() => setUserAction({ mode: 'bulk-delete', users: Object.values(selectedUsers) })}
+                      >
+                        Delete selected ({Object.keys(selectedUsers).length})
+                      </button>
+                      <button className="primary-button" onClick={() => setUserAction({ mode: 'add' })}>
+                        + Add user
+                      </button>
+                    </>
+                  )}
+                  <button className="refresh-button" onClick={loadDeviceUsers} disabled={usersLoading}>
+                    {usersLoading ? 'Refreshing...' : '↻ Refresh'}
+                  </button>
+                </div>
               </div>
 
               <div className="device-toolbar">
@@ -812,36 +951,92 @@ function App() {
                 <table>
                   <thead>
                     <tr>
+                      {user.role === 'Administrator' && (
+                        <th>
+                          <input
+                            type="checkbox"
+                            aria-label="Select all"
+                            checked={deviceUsers.length > 0 && deviceUsers.every(item => selectedUsers[item.id])}
+                            onChange={e => {
+                              const next = {}
+                              if (e.target.checked) deviceUsers.forEach(item => { next[item.id] = item })
+                              setSelectedUsers(next)
+                            }}
+                          />
+                        </th>
+                      )}
                       <th>DEVICE</th>
                       <th>PIN</th>
                       <th>NAME</th>
                       <th>CARD NUMBER</th>
                       <th>PRIVILEGE</th>
                       <th>LAST SEEN</th>
+                      {user.role === 'Administrator' && <th></th>}
                     </tr>
                   </thead>
                   <tbody>
                     {usersLoading && deviceUsers.length === 0 && (
-                      <tr><td colSpan="6">Loading device users...</td></tr>
+                      <tr><td colSpan="8">Loading device users...</td></tr>
                     )}
                     {!usersLoading && !usersError && deviceUsers.length === 0 && (
-                      <tr><td colSpan="6">No device users found.</td></tr>
+                      <tr><td colSpan="8">No device users found.</td></tr>
                     )}
                     {deviceUsers.map(item => (
                       <tr key={item.id}>
+                        {user.role === 'Administrator' && (
+                          <td>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${item.pin}`}
+                              checked={!!selectedUsers[item.id]}
+                              onChange={e => {
+                                const next = { ...selectedUsers }
+                                if (e.target.checked) next[item.id] = item
+                                else delete next[item.id]
+                                setSelectedUsers(next)
+                              }}
+                            />
+                          </td>
+                        )}
                         <td><strong>{item.device_name}</strong></td>
                         <td>{item.pin}</td>
                         <td>{item.name || '—'}</td>
                         <td>{item.card_number || '—'}</td>
-                        <td>{item.privilege || '—'}</td>
+                        <td>{privilegeLabel(item.privilege)}</td>
                         <td>{formatDate(item.last_seen_on_device)}</td>
+                        {user.role === 'Administrator' && (
+                          <td className="row-actions">
+                            <button className="refresh-button small-button" onClick={() => setUserAction({ mode: 'edit', user: item })}>Edit</button>
+                            <button className="refresh-button small-button danger-outline" onClick={() => setUserAction({ mode: 'delete', user: item })}>Delete</button>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              <p className="page-note">Maximum 500 records per request. Changes to device users are not enabled.</p>
+              <p className="page-note">
+                Maximum 500 records per request.
+                {user.role === 'Administrator'
+                  ? ' Edits and deletes are sent to the device on its next check-in; the list updates when the device confirms.'
+                  : ' Only Administrators can change device users.'}
+              </p>
             </section>
+
+            <DeviceUserChanges
+              csrfToken={csrfToken}
+              isAdmin={user.role === 'Administrator'}
+              refreshKey={changesKey}
+              onApplied={loadDeviceUsers}
+            />
+
+            <DeviceUserForm
+              action={userAction}
+              devices={devices.filter(device => device.full_protocol)}
+              csrfToken={csrfToken}
+              onClose={() => setUserAction(null)}
+              onQueued={() => { setChangesKey(key => key + 1); setSelectedUsers({}) }}
+            />
           </>
         )}
 
@@ -850,10 +1045,19 @@ function App() {
             <section className="welcome">
               <div>
                 <h2>Employee PIN Mapping</h2>
-                <p>Review the relationship between device PINs and Horilla employee codes.</p>
+                <p>Link each device PIN to its employee code. Reports and exports use this code.</p>
               </div>
-              <span className="standalone">READ ONLY</span>
+              <span className="standalone">
+                {['Administrator', 'HR'].includes(user.role) ? 'EDITABLE' : 'READ ONLY'}
+              </span>
             </section>
+
+            <EmployeeCodesEditor
+              devices={devices}
+              csrfToken={csrfToken}
+              canEdit={['Administrator', 'HR'].includes(user.role)}
+              onChanged={loadEmployeeMappings}
+            />
 
             <section className="section">
               <div className="section-heading">
@@ -915,10 +1119,13 @@ function App() {
                   </tbody>
                 </table>
               </div>
-              <p className="page-note">Mappings are displayed for review only. Verification and editing are not enabled.</p>
+              <p className="page-note">Every saved mapping. Change or remove a code in Set Employee Codes above.</p>
             </section>
           </>
         )}
+
+        {page === 'reports' && <ReportsPage devices={devices} />}
+        {page === 'attendance' && <AttendancePage devices={devices} />}
 
         <footer>
           © 2026 WiSilica Biometric Management

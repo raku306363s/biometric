@@ -1,20 +1,200 @@
 import hashlib
-from datetime import datetime
+import logging
+from datetime import timedelta
 
+from django.conf import settings
+from django.db import transaction
+from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.db import transaction
 
-from django.db.models import Q
-
+from . import protocol
 from .models import (
     BiometricDevice,
+    DeviceCommand,
     DeviceRequestLog,
     AttendancePunch,
     DeviceUser,
+    DeviceUserChange,
     EmployeePinMapping,
 )
+from .device_users import apply_command_result, redact_command
+from .userinfo import save_fingerprints, save_userinfo
+
+logger = logging.getLogger(__name__)
+
+MAX_BODY_BYTES = 1048576
+
+
+def _text(body):
+    return HttpResponse(body, content_type="text/plain")
+
+
+def uses_full_protocol(serial):
+    allowed = getattr(settings, "ADMS_FULL_PROTOCOL_SERIALS", [])
+    return "*" in allowed or serial in allowed
+
+
+def is_device_online(device, now=None):
+    now = now or timezone.now()
+    minutes = getattr(settings, "ADMS_ONLINE_MINUTES", 2)
+    return (
+        device.is_active
+        and device.last_seen is not None
+        and device.last_seen >= now - timedelta(minutes=minutes)
+    )
+
+
+def save_attlog(device, serial, body):
+    """Store ATTLOG lines. Returns (received, created)."""
+    received = 0
+    created = 0
+    tz = timezone.get_current_timezone()
+
+    for raw_line in body.splitlines():
+        record = protocol.parse_attlog_line(raw_line)
+        if record is None:
+            if raw_line.strip():
+                logger.warning("Skipped ATTLOG line from %s: %r", serial, raw_line[:200])
+            continue
+
+        received += 1
+
+        # Same key formula as the original receiver, so records already in
+        # the database are recognised when a device uploads them again.
+        transaction_key = hashlib.sha256(
+            f"{serial}|{record['line']}".encode("utf-8")
+        ).hexdigest()
+
+        _, was_created = AttendancePunch.objects.get_or_create(
+            transaction_key=transaction_key,
+            defaults={
+                "device": device,
+                "employee_pin": record["pin"],
+                "punch_time": timezone.make_aware(record["punch_time"], tz),
+                "punch_state": record["state"],
+                "verify_type": record["verify"],
+                "raw_data": record["line"],
+            },
+        )
+        if was_created:
+            created += 1
+
+    return received, created
+
+
+def _handle_cdata_get(request, device, serial):
+    """Registration: the device asks for its options."""
+    if not device or not uses_full_protocol(serial):
+        return _text("OK")
+
+    options = dict(settings.ADMS_OPTIONS)
+    if device.attlog_stamp:
+        options["attlog_stamp"] = device.attlog_stamp
+    if device.operlog_stamp:
+        options["operlog_stamp"] = device.operlog_stamp
+
+    device.registered_at = timezone.now()
+    device.save(update_fields=["registered_at"])
+
+    return _text(protocol.build_options_response(serial, options))
+
+
+def _handle_cdata_post(request, device, serial, body):
+    table = request.GET.get("table", "").upper()
+    stamp = request.GET.get("Stamp", "")[:30]
+
+    if not device:
+        # Unknown or deactivated device: accept so it does not retry
+        # forever, but store nothing beyond the request log.
+        return _text("OK")
+
+    if table == "ATTLOG":
+        received, created = save_attlog(device, serial, body)
+        fields = ["last_attlog_at"]
+        device.last_attlog_at = timezone.now()
+        if stamp:
+            device.attlog_stamp = stamp
+            fields.append("attlog_stamp")
+        device.save(update_fields=fields)
+        logger.info(
+            "ATTLOG from %s: %s lines, %s new", serial, received, created
+        )
+        return _text(f"OK: {received}")
+
+    if table in ("OPERLOG", "USERINFO", "USER"):
+        saved = save_userinfo(device, body)
+        save_fingerprints(device, body)
+        if stamp:
+            device.operlog_stamp = stamp
+            device.save(update_fields=["operlog_stamp"])
+        logger.info("%s from %s: %s users saved", table, serial, saved)
+        return _text("OK")
+
+    return _text("OK")
+
+
+def _handle_getrequest(request, device, serial):
+    if not device:
+        return _text("OK")
+
+    info = protocol.parse_info(request.GET.get("INFO", ""))
+    if info:
+        for key, value in info.items():
+            setattr(device, key, value)
+        device.info_updated_at = timezone.now()
+        device.save(update_fields=[*info.keys(), "info_updated_at"])
+
+    if not uses_full_protocol(serial):
+        return _text("OK")
+
+    pending = list(
+        DeviceCommand.objects
+        .select_for_update()
+        .filter(device=device, status="PENDING")
+        .order_by("created_at")[:10]
+    )
+    if not pending:
+        return _text("OK")
+
+    lines = []
+    now = timezone.now()
+    for command in pending:
+        command.device_command_id = command.device_command_id or command.id
+        lines.append(f"C:{command.device_command_id}:{command.command}")
+        command.status = "SENT"
+        command.sent_at = now
+        # Device passwords are only kept until the command is sent.
+        command.command = redact_command(command.command)
+        command.save(
+            update_fields=["device_command_id", "status", "sent_at", "command"]
+        )
+        DeviceUserChange.objects.filter(command=command, status="PENDING").update(
+            status="SENT", updated_at=now
+        )
+
+    return _text("\n".join(lines) + "\n")
+
+
+def _handle_devicecmd(request, device, body):
+    if not device:
+        return _text("OK")
+
+    now = timezone.now()
+    for result in protocol.parse_devicecmd_body(body):
+        command = DeviceCommand.objects.filter(
+            device=device, device_command_id=result["id"]
+        ).first()
+        if not command:
+            continue
+        command.return_code = result["return"]
+        command.status = "SUCCESS" if result["return"] == "0" else "FAILED"
+        command.completed_at = now
+        command.save(update_fields=["return_code", "status", "completed_at"])
+        apply_command_result(command)
+
+    return _text("OK")
 
 
 @csrf_exempt
@@ -23,86 +203,46 @@ def adms_receiver(request, endpoint=None):
         request.GET.get("SN")
         or request.POST.get("SN")
         or request.headers.get("SN", "")
-    )
+    )[:100]
 
     device = None
     if serial:
         device = BiometricDevice.objects.filter(
             serial_number=serial,
-            is_active=True
+            is_active=True,
         ).first()
 
-    remote_ip = request.META.get("REMOTE_ADDR")
-    raw_body = request.body[:1048576].decode(
-        "utf-8", errors="replace"
-    )
+    body = request.body[:MAX_BODY_BYTES].decode("utf-8", errors="replace")
+    endpoint = (endpoint or "").lower()
 
     with transaction.atomic():
         DeviceRequestLog.objects.create(
             device=device,
             serial_number=serial,
-            remote_ip=remote_ip,
+            remote_ip=request.META.get("REMOTE_ADDR"),
             method=request.method,
             path=request.path,
             query_string=request.META.get("QUERY_STRING", ""),
             content_type=request.content_type or "",
-            raw_body=raw_body,
+            raw_body=protocol.redact(body),
         )
 
         if device:
             device.last_seen = timezone.now()
             device.save(update_fields=["last_seen"])
 
-        # Process only attendance uploads.
-        if (
-            request.method == "POST"
-            and request.GET.get("table", "").upper() == "ATTLOG"
-        ):
-            for line in raw_body.splitlines():
-                line = line.strip()
+        if endpoint == "cdata":
+            if request.method == "POST":
+                return _handle_cdata_post(request, device, serial, body)
+            return _handle_cdata_get(request, device, serial)
 
-                if not line:
-                    continue
+        if endpoint == "getrequest":
+            return _handle_getrequest(request, device, serial)
 
-                # ATTLOG fields are TAB-separated.
-                fields = [field.strip() for field in line.split("\t")]
+        if endpoint == "devicecmd":
+            return _handle_devicecmd(request, device, body)
 
-                # Expected: PIN, datetime, status, verify,
-                # followed by five additional fields.
-                if len(fields) != 9:
-                    continue
-
-                employee_pin = fields[0]
-
-                try:
-                    punch_dt = datetime.strptime(
-                        fields[1], "%Y-%m-%d %H:%M:%S"
-                    )
-                except ValueError:
-                    continue
-
-                punch_dt = timezone.make_aware(
-                    punch_dt,
-                    timezone.get_current_timezone()
-                )
-
-                transaction_key = hashlib.sha256(
-                    f"{serial}|{line}".encode("utf-8")
-                ).hexdigest()
-
-                AttendancePunch.objects.get_or_create(
-                    transaction_key=transaction_key,
-                    defaults={
-                        "device": device,
-                        "employee_pin": employee_pin,
-                        "punch_time": punch_dt,
-                        "punch_state": fields[2],
-                        "verify_type": fields[3],
-                        "raw_data": line,
-                    }
-                )
-
-    return HttpResponse("OK", content_type="text/plain")
+    return _text("OK")
 
 
 def health(request):
@@ -112,44 +252,43 @@ def health(request):
         "timezone": "Asia/Kolkata",
     })
 
-def dashboard_api(request):
-    from datetime import timedelta
-    from django.db.models import Count
+def _iso(value):
+    return timezone.localtime(value).isoformat() if value else None
 
+
+def device_payload(device, now=None):
+    now = now or timezone.now()
+    return {
+        "id": device.id,
+        "name": device.name,
+        "serial_number": device.serial_number,
+        "ip_address": device.ip_address,
+        "port": device.port,
+        "is_active": device.is_active,
+        "is_online": is_device_online(device, now),
+        "last_seen": _iso(device.last_seen),
+        "created_at": _iso(device.created_at),
+        "firmware_version": device.firmware_version,
+        "user_count": device.user_count,
+        "fingerprint_count": device.fingerprint_count,
+        "attendance_count": device.attendance_count,
+        "info_updated_at": _iso(device.info_updated_at),
+        "registered_at": _iso(device.registered_at),
+        "last_attlog_at": _iso(device.last_attlog_at),
+        "full_protocol": uses_full_protocol(device.serial_number),
+    }
+
+
+def dashboard_api(request):
     if request.method != "GET":
         return JsonResponse({"error": "Method not allowed"}, status=405)
 
     now = timezone.now()
-    online_cutoff = now - timedelta(minutes=2)
 
     devices = BiometricDevice.objects.all().order_by("name")
 
-    device_data = []
-    online_count = 0
-
-    for device in devices:
-        is_online = (
-            device.is_active
-            and device.last_seen is not None
-            and device.last_seen >= online_cutoff
-        )
-
-        if is_online:
-            online_count += 1
-
-        device_data.append({
-            "id": device.id,
-            "name": device.name,
-            "serial_number": device.serial_number,
-            "ip_address": device.ip_address,
-            "port": device.port,
-            "is_active": device.is_active,
-            "is_online": is_online,
-            "last_seen": (
-                timezone.localtime(device.last_seen).isoformat()
-                if device.last_seen else None
-            ),
-        })
+    device_data = [device_payload(device, now) for device in devices]
+    online_count = sum(1 for item in device_data if item["is_online"])
 
     attendance = (
         AttendancePunch.objects
@@ -184,6 +323,13 @@ def dashboard_api(request):
             "synced_to_hrms": punch.synced_to_hrms,
         })
 
+    local_now = timezone.localtime(now)
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_punches = AttendancePunch.objects.filter(
+        punch_time__gte=day_start,
+        punch_time__lt=day_start + timedelta(days=1),
+    )
+
     return JsonResponse({
         "generated_at": timezone.localtime(now).isoformat(),
         "statistics": {
@@ -191,6 +337,10 @@ def dashboard_api(request):
             "active_devices": devices.filter(is_active=True).count(),
             "online_devices": online_count,
             "attendance_records": AttendancePunch.objects.count(),
+            "punches_today": today_punches.count(),
+            "present_today": (
+                today_punches.values("employee_pin").distinct().count()
+            ),
             "unique_employee_pins": (
                 AttendancePunch.objects
                 .values("employee_pin")
@@ -209,28 +359,8 @@ def devices_api(request):
 
     devices = BiometricDevice.objects.all().order_by("name")
 
-    device_data = []
-    for device in devices:
-        is_online = (
-            device.is_active
-            and device.last_seen is not None
-            and device.last_seen >= timezone.now() - timezone.timedelta(minutes=2)
-        )
-
-        device_data.append({
-            "id": device.id,
-            "name": device.name,
-            "serial_number": device.serial_number,
-            "ip_address": device.ip_address,
-            "port": device.port,
-            "is_active": device.is_active,
-            "is_online": is_online,
-            "last_seen": (
-                timezone.localtime(device.last_seen).isoformat()
-                if device.last_seen else None
-            ),
-            "created_at": timezone.localtime(device.created_at).isoformat(),
-        })
+    now = timezone.now()
+    device_data = [device_payload(device, now) for device in devices]
 
     logs = (
         DeviceRequestLog.objects
@@ -271,12 +401,6 @@ def device_detail_api(request, device_id):
         .order_by("-received_at")[:100]
     )
 
-    is_online = (
-        device.is_active
-        and device.last_seen is not None
-        and device.last_seen >= timezone.now() - timezone.timedelta(minutes=2)
-    )
-
     communications = []
     for log in logs:
         communications.append({
@@ -287,21 +411,23 @@ def device_detail_api(request, device_id):
             "received_at": timezone.localtime(log.received_at).isoformat(),
         })
 
+    commands = [
+        {
+            "id": command.id,
+            "command": redact_command(command.command),
+            "status": command.status,
+            "return_code": command.return_code,
+            "created_at": _iso(command.created_at),
+            "sent_at": _iso(command.sent_at),
+            "completed_at": _iso(command.completed_at),
+        }
+        for command in device.commands.order_by("-created_at")[:20]
+    ]
+
     return JsonResponse({
-        "device": {
-            "id": device.id,
-            "name": device.name,
-            "serial_number": device.serial_number,
-            "ip_address": device.ip_address,
-            "port": device.port,
-            "is_active": device.is_active,
-            "is_online": is_online,
-            "last_seen": (
-                timezone.localtime(device.last_seen).isoformat()
-                if device.last_seen else None
-            ),
-            "created_at": timezone.localtime(device.created_at).isoformat(),
-        },
+        "device": device_payload(device),
+        "commands": commands,
+        "allowed_commands": protocol.ALLOWED_COMMANDS,
         "communication_count": len(communications),
         "communications": communications,
     })
@@ -329,12 +455,37 @@ def device_users_api(request):
             | Q(card_number__icontains=search)
         )
 
+    if request.GET.get("mapping", "").strip().lower() == "unmapped":
+        mapped = set(
+            EmployeePinMapping.objects
+            .exclude(status="REJECTED")
+            .values_list("device_id", "device_pin")
+        )
+        mapped_ids = [
+            user_id
+            for user_id, device_id, pin in users.values_list("id", "device_id", "pin")
+            if (device_id, pin) in mapped
+        ]
+        users = users.exclude(id__in=mapped_ids)
+
     total = users.count()
-    users = users.order_by("device__name", "pin")[:500]
+    users = list(users.order_by("device__name", "pin")[:500])
+
+    mappings = {
+        (m.device_id, m.device_pin): m
+        for m in EmployeePinMapping.objects.filter(
+            device_id__in={u.device_id for u in users},
+            device_pin__in={u.pin for u in users},
+        )
+    }
 
     results = []
     for user in users:
+        mapping = mappings.get((user.device_id, user.pin))
         results.append({
+            "mapping_id": mapping.id if mapping else None,
+            "employee_code": mapping.employee_code if mapping else "",
+            "mapping_status": mapping.status if mapping else "",
             "id": user.id,
             "device_id": user.device_id,
             "device_name": user.device.name,
@@ -402,3 +553,225 @@ def employee_mappings_api(request):
         "count": len(results),
         "mappings": results,
     })
+
+
+
+def queue_device_command(request, device_id):
+    """Queue one of the allowed commands for a device (Administrator only)."""
+    import json
+
+    from django.shortcuts import get_object_or_404
+
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    device = get_object_or_404(BiometricDevice, id=device_id)
+
+    try:
+        data = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({"error": "Invalid request"}, status=400)
+
+    command_text = str(data.get("command", "")).strip().upper()
+    if command_text not in protocol.ALLOWED_COMMANDS:
+        return JsonResponse(
+            {
+                "error": "Command not allowed",
+                "allowed_commands": list(protocol.ALLOWED_COMMANDS),
+            },
+            status=400,
+        )
+
+    if not uses_full_protocol(device.serial_number):
+        return JsonResponse(
+            {
+                "error": (
+                    "This device is not enabled for commands. Add its serial "
+                    "number to ADMS_FULL_PROTOCOL_SERIALS first."
+                )
+            },
+            status=409,
+        )
+
+    command = DeviceCommand.objects.create(device=device, command=command_text)
+    return JsonResponse(
+        {
+            "id": command.id,
+            "command": command.command,
+            "status": command.status,
+            "created_at": _iso(command.created_at),
+        },
+        status=201,
+    )
+
+
+
+# ---------------------------------------------------------------------------
+# Employee code editing (Administrator and HR)
+# ---------------------------------------------------------------------------
+
+def _json_body(request):
+    import json
+
+    try:
+        data = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _mapping_payload(mapping):
+    return {
+        "id": mapping.id,
+        "employee_code": mapping.employee_code,
+        "device_id": mapping.device_id,
+        "device_name": mapping.device.name,
+        "device_pin": mapping.device_pin,
+        "status": mapping.status,
+        "verified_at": _iso(mapping.verified_at),
+        "notes": mapping.notes,
+    }
+
+
+def set_employee_code(device, pin, code, user, note=""):
+    """
+    Create or update the mapping for one device PIN.
+    Returns (mapping, error_message).
+    """
+    code = (code or "").strip()[:100]
+    pin = (pin or "").strip()[:100]
+    if not code or not pin:
+        return None, "Device PIN and employee code are required."
+
+    clash = (
+        EmployeePinMapping.objects
+        .filter(device=device, employee_code=code)
+        .exclude(device_pin=pin)
+        .first()
+    )
+    if clash:
+        return None, (
+            f"Employee code {code} is already used for PIN {clash.device_pin} "
+            f"on {device.name}."
+        )
+
+    stamp = timezone.localtime().strftime("%Y-%m-%d %H:%M")
+    audit = f"{note or 'Set'} by {user.get_username()} on {stamp}"
+
+    mapping, _ = EmployeePinMapping.objects.update_or_create(
+        device=device,
+        device_pin=pin,
+        defaults={
+            "employee_code": code,
+            "status": "VERIFIED",
+            "verified_at": timezone.now(),
+            "notes": audit,
+        },
+    )
+    return mapping, None
+
+
+def save_employee_mapping(request):
+    """
+    POST {"device_id": 1 | "all", "device_pin": "174", "employee_code": "WiINCDC174"}
+
+    device_id "all" applies the code to every device that has this PIN
+    registered (or every active device if the PIN is not registered yet).
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    data = _json_body(request)
+    if data is None:
+        return JsonResponse({"error": "Invalid request"}, status=400)
+
+    pin = str(data.get("device_pin", "")).strip()
+    code = str(data.get("employee_code", "")).strip()
+    device_id = data.get("device_id")
+
+    if device_id in (None, "", "all"):
+        device_ids = set(
+            DeviceUser.objects.filter(pin=pin).values_list("device_id", flat=True)
+        ) or set(BiometricDevice.objects.filter(is_active=True).values_list("id", flat=True))
+        devices = list(BiometricDevice.objects.filter(id__in=device_ids))
+    else:
+        try:
+            devices = [BiometricDevice.objects.get(id=int(device_id))]
+        except (ValueError, TypeError, BiometricDevice.DoesNotExist):
+            return JsonResponse({"error": "Unknown device"}, status=400)
+
+    saved, errors = [], []
+    with transaction.atomic():
+        for device in devices:
+            mapping, error = set_employee_code(device, pin, code, request.user)
+            if error:
+                errors.append(error)
+            else:
+                saved.append(_mapping_payload(mapping))
+        if errors:
+            transaction.set_rollback(True)
+            return JsonResponse({"error": " ".join(errors)}, status=409)
+
+    return JsonResponse({"saved": saved})
+
+
+def use_pin_as_employee_code(request):
+    """
+    POST {"items": [{"device_id": 1, "device_pin": "WiINCDC275"}, ...]}
+      or {"all_unmapped": true, "device_id": 1 (optional)}
+
+    Sets employee code = device PIN. Existing mappings are left alone when
+    all_unmapped is used.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    data = _json_body(request)
+    if data is None:
+        return JsonResponse({"error": "Invalid request"}, status=400)
+
+    users = DeviceUser.objects.select_related("device")
+    if data.get("all_unmapped"):
+        if data.get("device_id") not in (None, "", "all"):
+            try:
+                users = users.filter(device_id=int(data["device_id"]))
+            except (ValueError, TypeError):
+                return JsonResponse({"error": "Invalid device_id"}, status=400)
+        existing = set(
+            EmployeePinMapping.objects.values_list("device_id", "device_pin")
+        )
+        targets = [u for u in users if (u.device_id, u.pin) not in existing]
+    else:
+        items = data.get("items") or []
+        if not isinstance(items, list) or len(items) > 1000:
+            return JsonResponse({"error": "Invalid items"}, status=400)
+        wanted = set()
+        for item in items:
+            try:
+                wanted.add((int(item["device_id"]), str(item["device_pin"])))
+            except (KeyError, TypeError, ValueError):
+                return JsonResponse({"error": "Invalid items"}, status=400)
+        targets = [u for u in users if (u.device_id, u.pin) in wanted]
+
+    created, skipped = 0, []
+    with transaction.atomic():
+        for user in targets:
+            _, error = set_employee_code(
+                user.device, user.pin, user.pin, request.user, "Copied from device PIN"
+            )
+            if error:
+                skipped.append({"device_pin": user.pin, "reason": error})
+            else:
+                created += 1
+
+    return JsonResponse({"updated": created, "skipped": skipped})
+
+
+def delete_employee_mapping(request, mapping_id):
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    deleted, _ = EmployeePinMapping.objects.filter(id=mapping_id).delete()
+    if not deleted:
+        return JsonResponse({"error": "Mapping not found"}, status=404)
+    return JsonResponse({"deleted": mapping_id})

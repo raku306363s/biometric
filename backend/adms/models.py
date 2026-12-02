@@ -11,6 +11,19 @@ class BiometricDevice(models.Model):
     last_seen = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    # Reported by the device itself (INFO on getrequest).
+    firmware_version = models.CharField(max_length=100, blank=True)
+    user_count = models.PositiveIntegerField(null=True, blank=True)
+    fingerprint_count = models.PositiveIntegerField(null=True, blank=True)
+    attendance_count = models.PositiveIntegerField(null=True, blank=True)
+    info_updated_at = models.DateTimeField(null=True, blank=True)
+
+    # Push protocol bookkeeping.
+    registered_at = models.DateTimeField(null=True, blank=True)
+    attlog_stamp = models.CharField(max_length=30, blank=True)
+    operlog_stamp = models.CharField(max_length=30, blank=True)
+    last_attlog_at = models.DateTimeField(null=True, blank=True)
+
     def __str__(self):
         return f"{self.name} ({self.serial_number})"
 
@@ -29,7 +42,7 @@ class DeviceRequestLog(models.Model):
     query_string = models.TextField(blank=True)
     content_type = models.CharField(max_length=255, blank=True)
     raw_body = models.TextField(blank=True)
-    received_at = models.DateTimeField(auto_now_add=True)
+    received_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     def __str__(self):
         return f"{self.method} {self.path} - {self.received_at}"
@@ -55,6 +68,15 @@ class AttendancePunch(models.Model):
     )
     received_at = models.DateTimeField(auto_now_add=True)
     synced_to_hrms = models.BooleanField(default=False)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["punch_time"], name="adms_punch_time_idx"),
+            models.Index(
+                fields=["employee_pin", "punch_time"],
+                name="adms_punch_pin_time_idx",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.employee_pin} - {self.punch_time}"
@@ -88,6 +110,7 @@ class DeviceUser(models.Model):
 
 class DeviceCommand(models.Model):
     STATUS_CHOICES = [
+        ("WAITING", "Waiting for an earlier command"),
         ("PENDING", "Pending"),
         ("SENT", "Sent"),
         ("SUCCESS", "Success"),
@@ -99,7 +122,8 @@ class DeviceCommand(models.Model):
         on_delete=models.CASCADE,
         related_name="commands",
     )
-    command = models.CharField(max_length=500)
+    # Text, not CharField: fingerprint copy commands are several KB long.
+    command = models.TextField()
     status = models.CharField(
         max_length=20,
         choices=STATUS_CHOICES,
@@ -111,6 +135,14 @@ class DeviceCommand(models.Model):
         unique=True,
     )
     return_code = models.CharField(max_length=30, blank=True)
+    # A WAITING command is released only when its parent succeeds.
+    parent = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="followups",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     sent_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
@@ -185,6 +217,21 @@ class DeviceUserChange(models.Model):
     )
     pin = models.CharField(max_length=100)
 
+    ACTION_CHOICES = [
+        ("UPDATE", "Add or edit"),
+        ("DELETE", "Delete"),
+        ("PIN", "Change PIN"),
+    ]
+    action = models.CharField(
+        max_length=10,
+        choices=ACTION_CHOICES,
+        default="UPDATE",
+    )
+    new_pin = models.CharField(max_length=100, blank=True)
+    old_privilege = models.CharField(max_length=30, blank=True)
+    new_privilege = models.CharField(max_length=30, blank=True)
+    password_changed = models.BooleanField(default=False)
+
     old_name = models.CharField(max_length=200, blank=True)
     old_card_number = models.CharField(max_length=100, blank=True)
     new_name = models.CharField(max_length=200, blank=True)
@@ -218,3 +265,34 @@ class DeviceUserChange(models.Model):
 
     def __str__(self):
         return f"{self.device.name} - PIN {self.pin} - {self.status}"
+
+
+
+class FingerprintTemplate(models.Model):
+    """
+    Fingerprint templates uploaded by a device (OPERLOG "FP PIN=.. FID=.."),
+    kept so a user's fingerprints can be copied to a new PIN.
+    """
+
+    device = models.ForeignKey(
+        BiometricDevice,
+        on_delete=models.CASCADE,
+        related_name="fingerprint_templates",
+    )
+    pin = models.CharField(max_length=100)
+    finger_id = models.PositiveSmallIntegerField()
+    size = models.PositiveIntegerField(default=0)
+    valid = models.CharField(max_length=10, default="1")
+    template = models.TextField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["device", "pin", "finger_id"],
+                name="unique_fingerprint_per_finger",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.device.name} - {self.pin} - finger {self.finger_id}"
