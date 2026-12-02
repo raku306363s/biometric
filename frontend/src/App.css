@@ -496,3 +496,9 @@ footer { display: flex; justify-content: space-between; color: #9aa3b2; font-siz
 .attendance-status.absent { background: #fdecec; color: #c03535; }
 .pager { display: flex; justify-content: center; align-items: center; gap: 14px; margin-top: 14px; font-size: 12px; color: #778297; }
 .command-buttons { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+
+/* Employee code editor */
+.code-input { border: 1px solid #dbe3ef; border-radius: 6px; padding: 7px 9px; font-size: 12px; width: 150px; }
+.row-actions { display: flex; gap: 6px; }
+.row-actions .refresh-button { padding: 6px 10px; font-size: 11px; }
+.mapping-message { background: #eef5ff; border: 1px solid #cfe0ff; border-radius: 8px; padding: 10px 12px; color: #26354d; margin-bottom: 12px; }

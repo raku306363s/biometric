@@ -444,12 +444,37 @@ def device_users_api(request):
             | Q(card_number__icontains=search)
         )
 
+    if request.GET.get("mapping", "").strip().lower() == "unmapped":
+        mapped = set(
+            EmployeePinMapping.objects
+            .exclude(status="REJECTED")
+            .values_list("device_id", "device_pin")
+        )
+        mapped_ids = [
+            user_id
+            for user_id, device_id, pin in users.values_list("id", "device_id", "pin")
+            if (device_id, pin) in mapped
+        ]
+        users = users.exclude(id__in=mapped_ids)
+
     total = users.count()
-    users = users.order_by("device__name", "pin")[:500]
+    users = list(users.order_by("device__name", "pin")[:500])
+
+    mappings = {
+        (m.device_id, m.device_pin): m
+        for m in EmployeePinMapping.objects.filter(
+            device_id__in={u.device_id for u in users},
+            device_pin__in={u.pin for u in users},
+        )
+    }
 
     results = []
     for user in users:
+        mapping = mappings.get((user.device_id, user.pin))
         results.append({
+            "mapping_id": mapping.id if mapping else None,
+            "employee_code": mapping.employee_code if mapping else "",
+            "mapping_status": mapping.status if mapping else "",
             "id": user.id,
             "device_id": user.device_id,
             "device_name": user.device.name,
@@ -567,3 +592,175 @@ def queue_device_command(request, device_id):
         },
         status=201,
     )
+
+
+
+# ---------------------------------------------------------------------------
+# Employee code editing (Administrator and HR)
+# ---------------------------------------------------------------------------
+
+def _json_body(request):
+    import json
+
+    try:
+        data = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _mapping_payload(mapping):
+    return {
+        "id": mapping.id,
+        "employee_code": mapping.employee_code,
+        "device_id": mapping.device_id,
+        "device_name": mapping.device.name,
+        "device_pin": mapping.device_pin,
+        "status": mapping.status,
+        "verified_at": _iso(mapping.verified_at),
+        "notes": mapping.notes,
+    }
+
+
+def set_employee_code(device, pin, code, user, note=""):
+    """
+    Create or update the mapping for one device PIN.
+    Returns (mapping, error_message).
+    """
+    code = (code or "").strip()[:100]
+    pin = (pin or "").strip()[:100]
+    if not code or not pin:
+        return None, "Device PIN and employee code are required."
+
+    clash = (
+        EmployeePinMapping.objects
+        .filter(device=device, employee_code=code)
+        .exclude(device_pin=pin)
+        .first()
+    )
+    if clash:
+        return None, (
+            f"Employee code {code} is already used for PIN {clash.device_pin} "
+            f"on {device.name}."
+        )
+
+    stamp = timezone.localtime().strftime("%Y-%m-%d %H:%M")
+    audit = f"{note or 'Set'} by {user.get_username()} on {stamp}"
+
+    mapping, _ = EmployeePinMapping.objects.update_or_create(
+        device=device,
+        device_pin=pin,
+        defaults={
+            "employee_code": code,
+            "status": "VERIFIED",
+            "verified_at": timezone.now(),
+            "notes": audit,
+        },
+    )
+    return mapping, None
+
+
+def save_employee_mapping(request):
+    """
+    POST {"device_id": 1 | "all", "device_pin": "174", "employee_code": "WiINCDC174"}
+
+    device_id "all" applies the code to every device that has this PIN
+    registered (or every active device if the PIN is not registered yet).
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    data = _json_body(request)
+    if data is None:
+        return JsonResponse({"error": "Invalid request"}, status=400)
+
+    pin = str(data.get("device_pin", "")).strip()
+    code = str(data.get("employee_code", "")).strip()
+    device_id = data.get("device_id")
+
+    if device_id in (None, "", "all"):
+        device_ids = set(
+            DeviceUser.objects.filter(pin=pin).values_list("device_id", flat=True)
+        ) or set(BiometricDevice.objects.filter(is_active=True).values_list("id", flat=True))
+        devices = list(BiometricDevice.objects.filter(id__in=device_ids))
+    else:
+        try:
+            devices = [BiometricDevice.objects.get(id=int(device_id))]
+        except (ValueError, TypeError, BiometricDevice.DoesNotExist):
+            return JsonResponse({"error": "Unknown device"}, status=400)
+
+    saved, errors = [], []
+    with transaction.atomic():
+        for device in devices:
+            mapping, error = set_employee_code(device, pin, code, request.user)
+            if error:
+                errors.append(error)
+            else:
+                saved.append(_mapping_payload(mapping))
+        if errors:
+            transaction.set_rollback(True)
+            return JsonResponse({"error": " ".join(errors)}, status=409)
+
+    return JsonResponse({"saved": saved})
+
+
+def use_pin_as_employee_code(request):
+    """
+    POST {"items": [{"device_id": 1, "device_pin": "WiINCDC275"}, ...]}
+      or {"all_unmapped": true, "device_id": 1 (optional)}
+
+    Sets employee code = device PIN. Existing mappings are left alone when
+    all_unmapped is used.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    data = _json_body(request)
+    if data is None:
+        return JsonResponse({"error": "Invalid request"}, status=400)
+
+    users = DeviceUser.objects.select_related("device")
+    if data.get("all_unmapped"):
+        if data.get("device_id") not in (None, "", "all"):
+            try:
+                users = users.filter(device_id=int(data["device_id"]))
+            except (ValueError, TypeError):
+                return JsonResponse({"error": "Invalid device_id"}, status=400)
+        existing = set(
+            EmployeePinMapping.objects.values_list("device_id", "device_pin")
+        )
+        targets = [u for u in users if (u.device_id, u.pin) not in existing]
+    else:
+        items = data.get("items") or []
+        if not isinstance(items, list) or len(items) > 1000:
+            return JsonResponse({"error": "Invalid items"}, status=400)
+        wanted = set()
+        for item in items:
+            try:
+                wanted.add((int(item["device_id"]), str(item["device_pin"])))
+            except (KeyError, TypeError, ValueError):
+                return JsonResponse({"error": "Invalid items"}, status=400)
+        targets = [u for u in users if (u.device_id, u.pin) in wanted]
+
+    created, skipped = 0, []
+    with transaction.atomic():
+        for user in targets:
+            _, error = set_employee_code(
+                user.device, user.pin, user.pin, request.user, "Copied from device PIN"
+            )
+            if error:
+                skipped.append({"device_pin": user.pin, "reason": error})
+            else:
+                created += 1
+
+    return JsonResponse({"updated": created, "skipped": skipped})
+
+
+def delete_employee_mapping(request, mapping_id):
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    deleted, _ = EmployeePinMapping.objects.filter(id=mapping_id).delete()
+    if not deleted:
+        return JsonResponse({"error": "Mapping not found"}, status=404)
+    return JsonResponse({"deleted": mapping_id})

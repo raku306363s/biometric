@@ -246,3 +246,72 @@ class ReportTests(TestCase):
         response = self.client.post(url, data={"command": "info"}, content_type="application/json")
         self.assertEqual(response.status_code, 201)
         self.assertEqual(DeviceCommand.objects.get().command, "INFO")
+
+
+@override_settings(ADMS_FULL_PROTOCOL_SERIALS=[])
+class EmployeeCodeTests(TestCase):
+    def setUp(self):
+        self.d1 = BiometricDevice.objects.create(name="Door 1", serial_number=SN1, ip_address="192.168.1.224")
+        self.d2 = BiometricDevice.objects.create(name="Door 2", serial_number=SN2, ip_address="192.168.1.221")
+        for device in (self.d1, self.d2):
+            DeviceUser.objects.create(device=device, pin="WiINCDC275", name="Chilton")
+        DeviceUser.objects.create(device=self.d2, pin="174", name="Jawad")
+        EmployeePinMapping.objects.create(
+            device=self.d2, device_pin="174", employee_code="WiINCDC174", status="VERIFIED"
+        )
+        self.hr = User.objects.create_user("hr", password="pw-for-tests-only")
+        self.hr.groups.add(Group.objects.create(name="HR"))
+        self.viewer = User.objects.create_user("viewer", password="pw-for-tests-only")
+        self.viewer.groups.add(Group.objects.create(name="Viewer"))
+
+    def post(self, url, data):
+        return self.client.post(url, data=data, content_type="application/json")
+
+    def test_viewer_cannot_edit(self):
+        self.client.force_login(self.viewer)
+        response = self.post("/api/employee-mappings/save/", {"device_pin": "174", "employee_code": "X"})
+        self.assertEqual(response.status_code, 403)
+
+    def test_save_for_all_devices_with_that_pin(self):
+        self.client.force_login(self.hr)
+        response = self.post(
+            "/api/employee-mappings/save/",
+            {"device_id": "all", "device_pin": "WiINCDC275", "employee_code": "WiINCDC275"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            EmployeePinMapping.objects.filter(device_pin="WiINCDC275", status="VERIFIED").count(), 2
+        )
+        self.assertIn("by hr", EmployeePinMapping.objects.filter(device_pin="WiINCDC275").first().notes)
+
+    def test_duplicate_code_on_same_device_is_refused(self):
+        self.client.force_login(self.hr)
+        response = self.post(
+            "/api/employee-mappings/save/",
+            {"device_id": self.d2.id, "device_pin": "WiINCDC275", "employee_code": "WiINCDC174"},
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(EmployeePinMapping.objects.filter(device_pin="WiINCDC275").exists())
+
+    def test_use_pin_for_all_unmapped_keeps_existing(self):
+        self.client.force_login(self.hr)
+        data = self.post("/api/employee-mappings/use-pin/", {"all_unmapped": True}).json()
+        self.assertEqual(data["updated"], 2)
+        self.assertEqual(
+            EmployeePinMapping.objects.get(device=self.d2, device_pin="174").employee_code, "WiINCDC174"
+        )
+        self.assertEqual(
+            EmployeePinMapping.objects.get(device=self.d1, device_pin="WiINCDC275").employee_code, "WiINCDC275"
+        )
+
+    def test_unmapped_filter_and_delete(self):
+        self.client.force_login(self.hr)
+        users = self.client.get("/api/device-users/?mapping=unmapped").json()["device_users"]
+        self.assertEqual({u["pin"] for u in users}, {"WiINCDC275"})
+        all_users = self.client.get("/api/device-users/").json()["device_users"]
+        jawad = next(u for u in all_users if u["pin"] == "174")
+        self.assertEqual(jawad["employee_code"], "WiINCDC174")
+
+        response = self.post(f"/api/employee-mappings/{jawad['mapping_id']}/delete/", {})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(EmployeePinMapping.objects.filter(device_pin="174").exists())

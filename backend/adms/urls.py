@@ -3,6 +3,7 @@ from . import auth_views, reports, views
 
 ANY_ROLE = auth_views.require_roles("Administrator", "HR", "Viewer")
 ADMIN_ONLY = auth_views.require_roles("Administrator")
+ADMIN_OR_HR = auth_views.require_roles("Administrator", "HR")
 
 urlpatterns = [
     path("health/", views.health, name="health"),
@@ -49,6 +50,21 @@ urlpatterns = [
             views.employee_mappings_api
         ),
         name="employee_mappings_api",
+    ),
+    path(
+        "api/employee-mappings/save/",
+        ADMIN_OR_HR(views.save_employee_mapping),
+        name="save_employee_mapping",
+    ),
+    path(
+        "api/employee-mappings/use-pin/",
+        ADMIN_OR_HR(views.use_pin_as_employee_code),
+        name="use_pin_as_employee_code",
+    ),
+    path(
+        "api/employee-mappings/<int:mapping_id>/delete/",
+        ADMIN_OR_HR(views.delete_employee_mapping),
+        name="delete_employee_mapping",
     ),
 
     path(

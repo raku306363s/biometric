@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import './App.css'
 import ReportsPage from './ReportsPage'
+import EmployeeCodesEditor from './EmployeeCodesEditor'
 
 function App() {
   const [page, setPage] = useState('dashboard')
@@ -962,10 +963,19 @@ function App() {
             <section className="welcome">
               <div>
                 <h2>Employee PIN Mapping</h2>
-                <p>Review the relationship between device PINs and Horilla employee codes.</p>
+                <p>Link each device PIN to its employee code. Reports and exports use this code.</p>
               </div>
-              <span className="standalone">READ ONLY</span>
+              <span className="standalone">
+                {['Administrator', 'HR'].includes(user.role) ? 'EDITABLE' : 'READ ONLY'}
+              </span>
             </section>
+
+            <EmployeeCodesEditor
+              devices={devices}
+              csrfToken={csrfToken}
+              canEdit={['Administrator', 'HR'].includes(user.role)}
+              onChanged={loadEmployeeMappings}
+            />
 
             <section className="section">
               <div className="section-heading">
@@ -1027,7 +1037,7 @@ function App() {
                   </tbody>
                 </table>
               </div>
-              <p className="page-note">Mappings are displayed for review only. Verification and editing are not enabled.</p>
+              <p className="page-note">Every saved mapping. Change or remove a code in Set Employee Codes above.</p>
             </section>
           </>
         )}
