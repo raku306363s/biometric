@@ -1,0 +1,220 @@
+from django.conf import settings
+from django.db import models
+
+
+class BiometricDevice(models.Model):
+    name = models.CharField(max_length=100)
+    serial_number = models.CharField(max_length=100, unique=True)
+    ip_address = models.GenericIPAddressField()
+    port = models.PositiveIntegerField(default=85)
+    is_active = models.BooleanField(default=True)
+    last_seen = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.name} ({self.serial_number})"
+
+
+class DeviceRequestLog(models.Model):
+    device = models.ForeignKey(
+        BiometricDevice,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    serial_number = models.CharField(max_length=100, blank=True)
+    remote_ip = models.GenericIPAddressField(null=True, blank=True)
+    method = models.CharField(max_length=10)
+    path = models.CharField(max_length=255)
+    query_string = models.TextField(blank=True)
+    content_type = models.CharField(max_length=255, blank=True)
+    raw_body = models.TextField(blank=True)
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.method} {self.path} - {self.received_at}"
+
+
+class AttendancePunch(models.Model):
+    device = models.ForeignKey(
+        BiometricDevice,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    employee_pin = models.CharField(max_length=100)
+    punch_time = models.DateTimeField(null=True, blank=True)
+    punch_state = models.CharField(max_length=30, blank=True)
+    verify_type = models.CharField(max_length=30, blank=True)
+    raw_data = models.TextField(blank=True)
+    transaction_key = models.CharField(
+        max_length=128,
+        unique=True,
+        null=True,
+        blank=True,
+    )
+    received_at = models.DateTimeField(auto_now_add=True)
+    synced_to_hrms = models.BooleanField(default=False)
+
+    def __str__(self):
+        return f"{self.employee_pin} - {self.punch_time}"
+
+
+class DeviceUser(models.Model):
+    device = models.ForeignKey(
+        BiometricDevice,
+        on_delete=models.CASCADE,
+        related_name="registered_users",
+    )
+    pin = models.CharField(max_length=100)
+    name = models.CharField(max_length=200, blank=True)
+    privilege = models.CharField(max_length=30, blank=True)
+    card_number = models.CharField(max_length=100, blank=True)
+    raw_data = models.TextField(blank=True)
+    last_seen_on_device = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["device", "pin"],
+                name="unique_device_user_pin",
+            )
+        ]
+        ordering = ["pin"]
+
+    def __str__(self):
+        return f"{self.device.name} - {self.pin}"
+
+
+class DeviceCommand(models.Model):
+    STATUS_CHOICES = [
+        ("PENDING", "Pending"),
+        ("SENT", "Sent"),
+        ("SUCCESS", "Success"),
+        ("FAILED", "Failed"),
+    ]
+
+    device = models.ForeignKey(
+        BiometricDevice,
+        on_delete=models.CASCADE,
+        related_name="commands",
+    )
+    command = models.CharField(max_length=500)
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default="PENDING",
+    )
+    device_command_id = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        unique=True,
+    )
+    return_code = models.CharField(max_length=30, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["created_at"]
+
+    def __str__(self):
+        return f"{self.device.name} - {self.command} - {self.status}"
+
+class EmployeePinMapping(models.Model):
+    STATUS_CHOICES = [
+        ("PENDING", "Pending"),
+        ("VERIFIED", "Verified"),
+        ("REJECTED", "Rejected"),
+    ]
+
+    employee_code = models.CharField(max_length=100)
+    device = models.ForeignKey(
+        BiometricDevice,
+        on_delete=models.CASCADE,
+        related_name="employee_pin_mappings",
+    )
+    device_pin = models.CharField(max_length=100)
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default="PENDING",
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
+    notes = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["device", "device_pin"],
+                name="unique_device_pin_mapping",
+            ),
+            models.UniqueConstraint(
+                fields=["device", "employee_code"],
+                name="unique_employee_per_device",
+            ),
+        ]
+        ordering = ["employee_code", "device"]
+
+    def __str__(self):
+        return f"{self.employee_code} - {self.device.name} - {self.device_pin}"
+
+
+
+class DeviceUserChange(models.Model):
+    STATUS_CHOICES = [
+        ("PENDING", "Pending"),
+        ("SENT", "Sent"),
+        ("ACKNOWLEDGED", "Acknowledged"),
+        ("FAILED", "Failed"),
+        ("VERIFIED", "Verified"),
+    ]
+
+    device = models.ForeignKey(
+        BiometricDevice,
+        on_delete=models.CASCADE,
+        related_name="user_changes",
+    )
+    device_user = models.ForeignKey(
+        DeviceUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="change_history",
+    )
+    pin = models.CharField(max_length=100)
+
+    old_name = models.CharField(max_length=200, blank=True)
+    old_card_number = models.CharField(max_length=100, blank=True)
+    new_name = models.CharField(max_length=200, blank=True)
+    new_card_number = models.CharField(max_length=100, blank=True)
+
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="biometric_user_changes",
+    )
+    command = models.OneToOneField(
+        DeviceCommand,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="user_change",
+    )
+
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default="PENDING",
+    )
+    result_message = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.device.name} - PIN {self.pin} - {self.status}"

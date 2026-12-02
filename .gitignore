@@ -1,0 +1,57 @@
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# Application backups
+backups/
+*.backup
+*.bak
+*.dump
+*.sql
+*.tar.gz
+
+# Runtime data and logs
+logs/
+*.log
+*.sqlite3
+
+# Frontend dependencies and generated files
+node_modules/
+dist/
+build/
+
+# Database runtime files
+postgres/data/
+postgres/pgdata/
+
+# IDE and operating system
+.DS_Store
+.vscode/
+.idea/
+
+# Certificates and private keys
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Timestamped and named source backups
+*.backup*
+*.before-*
+*-before-*
+*.pre-*
+*.backup*
+*-before-*
+*.before-*
+*.orig

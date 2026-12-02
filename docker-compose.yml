@@ -1,0 +1,50 @@
+services:
+  db:
+    image: postgres:17
+    container_name: biometric-postgres
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - biometric_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U biometric_admin -d biometric_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: biometric-redis
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    container_name: biometric-backend
+    restart: unless-stopped
+    command: python manage.py runserver 0.0.0.0:8000
+    env_file: .env
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      REDIS_HOST: redis
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./backend:/app
+      - ./logs:/app/logs
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  frontend:
+    build: ./frontend
+    container_name: biometric-frontend
+    restart: unless-stopped
+    ports:
+      - "192.168.1.33:8080:80"
+    depends_on:
+      - backend
+volumes:
+  biometric_pgdata:
