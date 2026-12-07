@@ -124,7 +124,9 @@ ADMS_OPTIONS = {
     "trans_interval": os.getenv("ADMS_TRANS_INTERVAL", "1"),
     # Older Push 2.x firmware expects the 10-digit bit mask:
     # AttLog, OpLog, AttPhoto, EnrollFP, EnrollUser, FPImag, ChgUser, ChgFP...
-    "trans_flag": os.getenv("ADMS_TRANS_FLAG", "1111000000"),
+    # EnrollUser and ChgUser must be on, or users added on the device are
+    # never uploaded.
+    "trans_flag": os.getenv("ADMS_TRANS_FLAG", "1111101100"),
     # Leave empty so the device keeps its own clock settings.
     "timezone": os.getenv("ADMS_TIMEZONE", ""),
 }
@@ -144,3 +146,7 @@ ADMS_REQUEST_LOG_DAYS = int(os.getenv("ADMS_REQUEST_LOG_DAYS", "30"))
 # counts as late.
 ATTENDANCE_WORK_START = os.getenv("ATTENDANCE_WORK_START", "09:30")
 ATTENDANCE_LATE_GRACE_MINUTES = int(os.getenv("ATTENDANCE_LATE_GRACE_MINUTES", "0"))
+
+# Ask a device for its full user list when its reported user count differs
+# from ours, at most once per this many minutes (0 turns it off).
+ADMS_USER_RESYNC_MINUTES = int(os.getenv("ADMS_USER_RESYNC_MINUTES", "60"))

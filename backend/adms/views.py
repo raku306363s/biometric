@@ -135,6 +135,52 @@ def _handle_cdata_post(request, device, serial, body):
     return _text("OK")
 
 
+USER_QUERY_COMMAND = "DATA QUERY USERINFO"
+
+
+def queue_user_sync(device):
+    """Queue a full user-list upload unless one is already waiting."""
+    if DeviceCommand.objects.filter(
+        device=device, command=USER_QUERY_COMMAND, status__in=["PENDING", "SENT"],
+        created_at__gte=timezone.now() - timedelta(minutes=10),
+    ).exists():
+        return None
+    return DeviceCommand.objects.create(device=device, command=USER_QUERY_COMMAND)
+
+
+def maybe_queue_user_resync(device):
+    """
+    If the device reports a different number of users than we hold, ask it
+    for the full list (rate-limited by ADMS_USER_RESYNC_MINUTES).
+    """
+    minutes = getattr(settings, "ADMS_USER_RESYNC_MINUTES", 60)
+    if not minutes or device.user_count is None:
+        return
+    if device.registered_users.count() == device.user_count:
+        return
+    if DeviceCommand.objects.filter(
+        device=device,
+        command=USER_QUERY_COMMAND,
+        created_at__gte=timezone.now() - timedelta(minutes=minutes),
+    ).exists():
+        return
+    queue_user_sync(device)
+
+
+def sync_device_users(request):
+    """POST: ask every enabled device to upload its full user list."""
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    queued, skipped = [], []
+    for device in BiometricDevice.objects.filter(is_active=True).order_by("name"):
+        if not uses_full_protocol(device.serial_number):
+            skipped.append(device.name)
+            continue
+        queue_user_sync(device)
+        queued.append(device.name)
+    return JsonResponse({"queued": queued, "not_enabled": skipped})
+
+
 def _handle_getrequest(request, device, serial):
     if not device:
         return _text("OK")
@@ -148,6 +194,8 @@ def _handle_getrequest(request, device, serial):
 
     if not uses_full_protocol(serial):
         return _text("OK")
+
+    maybe_queue_user_resync(device)
 
     pending = list(
         DeviceCommand.objects

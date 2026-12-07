@@ -24,6 +24,7 @@ function App() {
   const [userAction, setUserAction] = useState(null)
   const [changesKey, setChangesKey] = useState(0)
   const [selectedUsers, setSelectedUsers] = useState({})
+  const [syncMessage, setSyncMessage] = useState('')
 
   const [deviceUsers, setDeviceUsers] = useState([])
   const [usersLoading, setUsersLoading] = useState(false)
@@ -262,6 +263,25 @@ function App() {
     if (!user || page !== 'employee-mappings') return
     loadEmployeeMappings()
   }, [page, user, loadEmployeeMappings])
+
+  const syncUsersFromDevices = async () => {
+    setSyncMessage('')
+    try {
+      const response = await fetch('/api/device-users/sync/', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-CSRFToken': csrfToken },
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+      const parts = []
+      if (data.queued.length) parts.push(`Asked ${data.queued.join(', ')} for their user lists. New users appear here within a minute or two; press Refresh.`)
+      if (data.not_enabled.length) parts.push(`${data.not_enabled.join(', ')} not enabled for commands yet.`)
+      setSyncMessage(parts.join(' '))
+    } catch (err) {
+      setSyncMessage(err.message || 'Unable to request a sync')
+    }
+  }
 
   const queueCommand = async (deviceId, command) => {
     setCommandBusy(true)
@@ -910,6 +930,11 @@ function App() {
                   <p>{deviceUsers.length} records currently displayed</p>
                 </div>
                 <div className="quick-ranges">
+                  {['Administrator', 'HR'].includes(user.role) && (
+                    <button className="refresh-button" onClick={syncUsersFromDevices}>
+                      ⇅ Sync from devices
+                    </button>
+                  )}
                   {user.role === 'Administrator' && (
                     <>
                       <button
@@ -945,6 +970,7 @@ function App() {
                 </select>
               </div>
 
+              {syncMessage && <div className="page-note mapping-message">{syncMessage}</div>}
               {usersError && <div className="api-error">Device Users API error: {usersError}</div>}
 
               <div className="table-wrap">

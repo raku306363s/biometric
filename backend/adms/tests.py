@@ -110,7 +110,7 @@ class ReceiverTests(TestCase):
         body = response.content.decode()
         self.assertTrue(body.startswith(f"GET OPTION FROM: {SN1}\n"))
         self.assertIn("ATTLOGStamp=9999", body)
-        self.assertIn("TransFlag=1111000000", body)
+        self.assertIn("TransFlag=1111101100", body)
         self.assertNotIn("TimeZone", body)
 
         # Device 2 is not in the list and keeps the old answer.
@@ -537,3 +537,38 @@ class TodayAttendanceTests(TestCase):
         self.assertTrue(rows["1012"]["inside"])
         self.assertEqual(data["absent"][0]["employee_pin"], "1013")
         self.assertEqual(data["recent_punches"][0]["time"], "18:00:00")
+
+
+@override_settings(ADMS_FULL_PROTOCOL_SERIALS=[SN1], ADMS_USER_RESYNC_MINUTES=60)
+class UserSyncTests(TestCase):
+    def setUp(self):
+        self.d1 = BiometricDevice.objects.create(name="Door 1", serial_number=SN1, ip_address="192.168.1.224")
+        DeviceUser.objects.create(device=self.d1, pin="1011", name="Basil")
+
+    def poll(self, info=""):
+        return self.client.get(f"/iclock/getrequest.aspx?SN={SN1}{info}").content.decode()
+
+    def test_count_mismatch_queues_one_user_query(self):
+        info = "&INFO=Ver%202.0.3,2,37,43296,192.168.1.224,10,-1,0,0,100"
+        self.assertIn("DATA QUERY USERINFO", self.poll(info))
+        self.assertEqual(self.poll(info), "OK")  # rate-limited
+        self.assertEqual(DeviceCommand.objects.count(), 1)
+
+    def test_matching_count_queues_nothing(self):
+        self.assertEqual(self.poll("&INFO=Ver%202.0.3,1,1,1,192.168.1.224"), "OK")
+
+    def test_new_user_upload_appears(self):
+        self.client.post(
+            f"/iclock/cdata.aspx?SN={SN1}&table=OPERLOG&Stamp=5",
+            data="USER PIN=WiINCDC290\tName=New Joiner\tPri=0\tPasswd=\tCard=[0000000000]\tGrp=1\tTZ=\n",
+            content_type="text/plain",
+        )
+        self.assertTrue(DeviceUser.objects.filter(device=self.d1, pin="WiINCDC290", name="New Joiner").exists())
+
+    def test_sync_button(self):
+        hr = User.objects.create_user("hr", password="pw-for-tests-only")
+        hr.groups.add(Group.objects.create(name="HR"))
+        self.client.force_login(hr)
+        data = self.client.post("/api/device-users/sync/").json()
+        self.assertEqual(data["queued"], ["Door 1"])
+        self.assertIn("C:", self.poll())

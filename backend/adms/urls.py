@@ -55,6 +55,11 @@ urlpatterns = [
         name="delete_device_user",
     ),
     path(
+        "api/device-users/sync/",
+        ADMIN_OR_HR(views.sync_device_users),
+        name="sync_device_users",
+    ),
+    path(
         "api/device-users/change-pin/",
         ADMIN_ONLY(device_users.change_device_user_pin),
         name="change_device_user_pin",
