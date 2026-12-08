@@ -21,7 +21,7 @@ services:
     build: ./backend
     container_name: biometric-backend
     restart: unless-stopped
-    command: python manage.py runserver 0.0.0.0:8000
+    command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 60 --access-logfile -
     env_file: .env
     environment:
       DB_HOST: db

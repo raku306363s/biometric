@@ -55,3 +55,6 @@ postgres/pgdata/
 *-before-*
 *.before-*
 *.orig
+
+# Local test database
+backend/test.sqlite3
