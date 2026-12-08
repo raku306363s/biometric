@@ -11,10 +11,16 @@ ALLOWED_HOSTS = [
     "localhost",
     "127.0.0.1",
     "biometric.wisilica.com",
+    "biometric.wisilica.local",
+] + [
+    host.strip()
+    for host in os.getenv("DJANGO_ALLOWED_HOSTS", "").split(",")
+    if host.strip()
 ]
 
 CSRF_TRUSTED_ORIGINS = [
     "http://192.168.1.33:8080",
+    "http://biometric.wisilica.local:8080",
 ] + [
     origin.strip()
     for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "").split(",")
