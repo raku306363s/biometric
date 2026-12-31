@@ -46,6 +46,18 @@ PASS_EVENTS = {
     0x65: "PIN + password",
 }
 
+# "minor" types about the door itself. Opened, closed, forced and held open
+# need a door sensor wired to the terminal's door contact input.
+DOOR_EVENTS = {
+    0x15: "UNLOCKED",
+    0x16: "LOCKED",
+    0x17: "EXIT_BUTTON",
+    0x19: "OPENED",
+    0x1A: "CLOSED",
+    0x1B: "FORCED",
+    0x1C: "HELD_OPEN",
+}
+
 # attendanceStatus -> the state codes used by the X990s.
 ATTENDANCE_STATES = {
     "checkIn": "0",
@@ -90,6 +102,21 @@ def parse_event(event, default_tz):
         "state": ATTENDANCE_STATES.get(event.get("attendanceStatus"), ""),
         "serial_no": event.get("serialNo", ""),
         "minor": minor,
+    }
+
+
+def parse_door_event(event, default_tz):
+    """Turn one AcsEvent record into a door event, or None if it is not one."""
+    minor = event.get("minor")
+    if event.get("major") != ACCESS_EVENT or minor not in DOOR_EVENTS:
+        return None
+    happened_at = parse_time(event.get("time", ""), default_tz)
+    if happened_at is None:
+        return None
+    return {
+        "event": DOOR_EVENTS[minor],
+        "happened_at": happened_at,
+        "serial_no": event.get("serialNo", ""),
     }
 
 
@@ -186,7 +213,7 @@ class HikvisionClient:
             "AcsEventCond", "AcsEvent", "InfoList",
             {
                 "major": ACCESS_EVENT,
-                "minor": 0,  # All; filtered by parse_event().
+                "minor": 0,  # All; sorted out by the parse functions.
                 "startTime": start.isoformat(timespec="seconds"),
                 "endTime": end.isoformat(timespec="seconds"),
             },

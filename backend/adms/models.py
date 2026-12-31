@@ -134,6 +134,43 @@ class AttendancePunch(models.Model):
         return f"{self.employee_pin} - {self.punch_time}"
 
 
+class DoorEvent(models.Model):
+    """What happened to the door itself, as reported by its device."""
+
+    EVENT_CHOICES = [
+        ("UNLOCKED", "Lock released"),
+        ("LOCKED", "Lock closed"),
+        ("EXIT_BUTTON", "Exit button pressed"),
+        ("OPENED", "Door opened"),
+        ("CLOSED", "Door closed"),
+        ("FORCED", "Door forced open"),
+        ("HELD_OPEN", "Door held open too long"),
+    ]
+    # Only reported when a door sensor is wired to the device.
+    SENSOR_EVENTS = ("OPENED", "CLOSED", "FORCED", "HELD_OPEN")
+
+    device = models.ForeignKey(
+        BiometricDevice,
+        on_delete=models.CASCADE,
+        related_name="door_events",
+    )
+    event = models.CharField(max_length=20, choices=EVENT_CHOICES)
+    happened_at = models.DateTimeField()
+    transaction_key = models.CharField(max_length=128, unique=True)
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["happened_at"], name="adms_door_time_idx"),
+            models.Index(
+                fields=["device", "happened_at"], name="adms_door_device_time_idx"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.device.name} - {self.event} - {self.happened_at}"
+
+
 class DeviceUser(models.Model):
     device = models.ForeignKey(
         BiometricDevice,

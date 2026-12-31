@@ -9,7 +9,7 @@ from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from .models import AttendancePunch, BiometricDevice, DeviceUser
+from .models import AttendancePunch, BiometricDevice, DeviceUser, DoorEvent
 
 SERIAL = "DS-K1T320EFWX20231227V040100ENFX1234567"
 
@@ -132,6 +132,40 @@ class HikvisionTests(TestCase):
             [p.verify_type for p in punches], ["15", "1", "2", "Face + fingerprint"])
         self.assertEqual(punches[0].punch_state, "0")
         self.assertEqual(punches[0].punch_time, self.now - timedelta(minutes=9))
+
+    def test_door_events_are_logged_with_people(self):
+        self.poll()
+        viewer = User.objects.create_user("viewer", password="pw-for-tests-only")
+        viewer.groups.add(Group.objects.create(name="Viewer"))
+        self.client.force_login(viewer)
+        day = (self.now - timedelta(minutes=9)).date().isoformat()
+        url = f"/api/door-log/?start={day}&end={self.now.date().isoformat()}"
+        self.assertIsNone(self.client.get(url).json()["doors"][0]["state"])
+
+        self.event(9)
+        for minutes_ago, minor in [(8, 0x15), (7, 0x19), (6, 0x1C), (5, 0x1A), (4, 0x17), (3, 0x18)]:
+            self.event(minutes_ago, minor=minor, pin="")
+        self.poll()
+        uploaded = self.device.last_attlog_at
+        # Reading the same events again adds nothing.
+        self.assertIn("0 new punches", self.poll())
+        self.assertEqual(self.device.last_attlog_at, uploaded)
+        self.assertEqual(DoorEvent.objects.count(), 5)
+        self.assertEqual(AttendancePunch.objects.count(), 1)
+        self.assertEqual(self.device.event_cursor, self.now - timedelta(minutes=4))
+
+        data = self.client.get(url).json()
+        self.assertEqual(
+            [row["event"] for row in data["rows"]],
+            ["EXIT_BUTTON", "CLOSED", "HELD_OPEN", "OPENED", "UNLOCKED", "PERSON"])
+        self.assertEqual(data["rows"][-1]["label"], "Basil (1011)")
+        self.assertEqual((data["count"], data["alerts"]), (6, 1))
+        self.assertEqual(data["doors"][0]["state"], "CLOSED")
+        second = self.client.get(url + "&page=2&page_size=4").json()
+        self.assertEqual([r["event"] for r in second["rows"]], ["UNLOCKED", "PERSON"])
+        self.assertEqual(self.client.get(url + "&events=door").json()["count"], 5)
+        self.client.logout()
+        self.assertEqual(self.client.get(url).status_code, 401)
 
     def test_interrupted_read_is_completed_later(self):
         for minute in range(300, 200, -1):

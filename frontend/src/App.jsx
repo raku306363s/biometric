@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import './App.css'
+import DoorLogPage from './DoorLogPage'
 import ReportsPage from './ReportsPage'
 import AttendancePage from './AttendancePage'
 import DeviceSettings, { deviceUse } from './DeviceSettings'
@@ -432,6 +433,11 @@ function App() {
             </>
           )}
           {['Administrator', 'HR', 'Viewer'].includes(user.role) && (
+            <button className={page === 'door-log' ? 'active' : ''} onClick={() => navigate('door-log')}>
+              ◫ <span>Door Log</span>
+            </button>
+          )}
+          {['Administrator', 'HR', 'Viewer'].includes(user.role) && (
             <button className={page === 'reports' ? 'active' : ''} onClick={() => navigate('reports')}>
               ▤ <span>Reports</span>
             </button>
@@ -456,6 +462,7 @@ function App() {
                 'device-users': 'Device Users',
                 'employee-mappings': 'Employee Mapping',
                 reports: 'Attendance Reports',
+                'door-log': 'Door Log',
                 attendance: 'Attendance',
               }[page] || 'Overview'}
             </div>
@@ -466,6 +473,7 @@ function App() {
               'device-users': 'Device Users',
               'employee-mappings': 'Employee Mapping',
               reports: 'Attendance Reports',
+              'door-log': 'Door Log',
               attendance: 'Attendance',
             }[page] || 'Dashboard'}</h1>
           </div>
@@ -1194,6 +1202,7 @@ function App() {
           }}
         />
 
+        {page === 'door-log' && <DoorLogPage devices={devices} />}
         {page === 'reports' && <ReportsPage devices={devices} />}
         {page === 'attendance' && <AttendancePage devices={devices} />}
 

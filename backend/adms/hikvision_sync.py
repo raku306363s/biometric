@@ -9,8 +9,13 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from .hikvision import HikvisionClient, HikvisionError, parse_event
-from .models import AttendancePunch, BiometricDevice, DeviceUser
+from .hikvision import (
+    HikvisionClient,
+    HikvisionError,
+    parse_door_event,
+    parse_event,
+)
+from .models import AttendancePunch, BiometricDevice, DeviceUser, DoorEvent
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +101,29 @@ def sync_users(device, client):
     return len(seen)
 
 
+def _key(device, serial_no, what, moment):
+    text = f"hikvision|{device.id}|{serial_no}|{what}|{int(moment.timestamp())}"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def save_door_event(device, event):
+    """Store one event if it is about the door. Returns its dict or None."""
+    record = parse_door_event(event, timezone.get_current_timezone())
+    if record is None:
+        return None
+    DoorEvent.objects.get_or_create(
+        transaction_key=_key(
+            device, record["serial_no"], record["event"], record["happened_at"]
+        ),
+        defaults={
+            "device": device,
+            "event": record["event"],
+            "happened_at": record["happened_at"],
+        },
+    )
+    return record
+
+
 def save_event(device, event):
     """Store one event if it is a punch. Returns the punch dict or None."""
     record = parse_event(event, timezone.get_current_timezone())
@@ -103,12 +131,9 @@ def save_event(device, event):
         return None
     # serialNo restarts when the terminal's log is cleared, so the time and
     # the PIN are part of the key too.
-    key = "|".join([
-        "hikvision", str(device.id), str(record["serial_no"]), record["pin"],
-        str(int(record["punch_time"].timestamp())),
-    ])
-    AttendancePunch.objects.get_or_create(
-        transaction_key=hashlib.sha256(key.encode("utf-8")).hexdigest(),
+    key = _key(device, record["serial_no"], record["pin"], record["punch_time"])
+    _, record["created"] = AttendancePunch.objects.get_or_create(
+        transaction_key=key,
         defaults={
             "device": device,
             "employee_pin": record["pin"],
@@ -127,7 +152,10 @@ def save_event(device, event):
 
 
 def sync_events(device, client):
-    """Collect punches made since the last read. Returns how many were read."""
+    """
+    Collect punches and door events since the last read. Returns the number
+    of new punches.
+    """
     now = timezone.localtime()
     start = (
         timezone.localtime(device.event_cursor) - OVERLAP
@@ -137,19 +165,26 @@ def sync_events(device, client):
     received = 0
     for page in client.event_pages(start, now + timedelta(days=1)):
         for event in page:
-            record = save_event(device, event)
-            if record is None:
-                continue
-            received += 1
+            punch = save_event(device, event)
+            if punch:
+                received += punch["created"]
+                moment = punch["punch_time"]
+            else:
+                door = save_door_event(device, event)
+                if door is None:
+                    continue
+                moment = door["happened_at"]
             # A clock that runs ahead must not make us skip later punches.
-            seen = min(record["punch_time"], now)
+            seen = min(moment, now)
             newest = max(newest, seen) if newest else seen
 
     # Only after the last page, so an interrupted read is repeated in full.
     if newest != device.event_cursor:
         device.event_cursor = newest
+        device.save(update_fields=["event_cursor"])
+    if received:
         device.last_attlog_at = now
-        device.save(update_fields=["event_cursor", "last_attlog_at"])
+        device.save(update_fields=["last_attlog_at"])
     return received
 
 

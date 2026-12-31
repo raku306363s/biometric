@@ -68,6 +68,6 @@ class Command(BaseCommand):
                 next_full[key] = now + FULL_EVERY
             if verbose:
                 self.stdout.write(
-                    f"{device.name}: OK, {received} punches read, "
+                    f"{device.name}: OK, {received} new punches, "
                     f"{device.user_count} users. {device.last_error}".strip()
                 )

@@ -49,7 +49,7 @@ docker compose up -d
 docker compose exec -T -e DJANGO_DB=sqlite backend python manage.py test adms
 ```
 
-Migration `0008` only adds columns.
+Migrations `0008` and `0009` only add columns and a table.
 
 ## 3. In the console (Administrator)
 
@@ -70,7 +70,7 @@ configuration for port 85, or their door records will not arrive.
 docker compose exec -T backend python manage.py poll_hikvision --once
 ```
 
-It should print `OK`, with the number of punches and users. Then punch once
+It should print `OK`, with the number of new punches and users. Then punch once
 at the entrance and look at **Attendance** within a minute.
 
 | Message | What to do |
@@ -86,6 +86,56 @@ The same messages show on the **Devices** page. Service log:
 Users of this terminal are added and removed on the terminal or its web page.
 The console copies the list about every 10 minutes.
 
+## 5. Door log
+
+**Door Log** in the console shows who was let in and what the entrance door
+did. What arrives depends on the wiring:
+
+| Event | Needs |
+| --- | --- |
+| Lock released / closed | Lock wired to the terminal's lock output |
+| Exit button pressed | Button wired to the terminal's exit button input, not straight to the lock |
+| Opened, closed, forced open, held open too long | A door sensor (magnetic contact) wired to the terminal's door contact input |
+
+A magnetic lock is not a door sensor. Some have a sensor output (often
+marked NO / NC / COM) that can be wired to the door contact input.
+
+To test it, let one person in, open and close the door, hold it open longer
+than the terminal's door-open time, and press the exit button. The events
+should appear within a minute. If the card for Main Entrance still says "No
+sensor data", the terminal is not reporting the sensor.
+
+## 6. Test: do the X990s send door events?
+
+The app does not read door events from the X990s yet, because it is not
+known whether they send any. This test only looks; it changes nothing on
+the server.
+
+1. Wire a door sensor to **one** X990 and set the door sensor type (normally
+   open or closed) in its access control menu.
+2. Wait two minutes without using the door. Then write down the time and,
+   one minute apart: open the door with a finger and close it; hold it open
+   until the alarm; press the exit button; open it without a finger if that
+   is possible.
+3. Within 15 minutes, show everything the X990s sent apart from their
+   regular check-ins:
+
+   ```bash
+   docker compose exec -T db psql -U biometric_admin -d biometric_db -c \
+   "SELECT received_at AT TIME ZONE 'Asia/Kolkata' AS at, serial_number,
+           path, query_string, left(raw_body, 300) AS body
+    FROM adms_devicerequestlog
+    WHERE serial_number LIKE 'OIN%' AND method = 'POST'
+      AND received_at > now() - interval '15 minutes'
+    ORDER BY id;"
+   ```
+
+Finger punches appear as `table=ATTLOG`. If other lines (for example
+`OPLOG` in `table=OPERLOG`) appear at the times you opened or held the door,
+the X990 reports door events and they can be added to the Door Log. If only
+`ATTLOG` lines appear, it does not send them with its current settings. If
+nothing appears, not even the punch, the device is not reaching the server.
+
 ## Rollback
 
 ```bash
@@ -94,5 +144,5 @@ git checkout claude/attendance-reports-and-handshake
 docker compose build backend frontend && docker compose up -d
 ```
 
-Migration `0008` can stay in place: the older code ignores the new columns.
+Migrations `0008` and `0009` can stay in place: the older code ignores them.
 With the older code, store room door records count as attendance again.
