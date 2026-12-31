@@ -14,7 +14,7 @@ from .models import (
 class BiometricDeviceAdmin(admin.ModelAdmin):
     list_display = (
         "name", "serial_number", "ip_address", "port", "is_active",
-        "last_seen", "firmware_version", "user_count", "attendance_count",
+        "purpose", "last_seen", "firmware_version", "user_count", "attendance_count",
     )
     search_fields = ("name", "serial_number", "ip_address")
 

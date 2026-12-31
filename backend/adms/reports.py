@@ -13,11 +13,17 @@ import io
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 
+from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 
 from . import protocol
-from .models import AttendancePunch, DeviceUser, EmployeePinMapping
+from .models import (
+    AttendancePunch,
+    BiometricDevice,
+    DeviceUser,
+    EmployeePinMapping,
+)
 
 MAX_RANGE_DAYS = 92
 MAX_ABSENT_RANGE_DAYS = 31
@@ -86,6 +92,8 @@ def parse_filters(params):
         "end": end,
         "device_id": device_id,
         "pin": params.get("pin", "").strip()[:100],
+        # "door" lists entries at doors that are not used for attendance.
+        "door": params.get("log", "").strip() == "door",
         "include_absent": params.get("include_absent", "") in ("1", "true", "yes"),
     }
 
@@ -101,8 +109,10 @@ def _bounds(filters):
 
 def punch_queryset(filters):
     start, end = _bounds(filters)
+    punches = AttendancePunch.objects.all()
+    punches = punches.door_access() if filters["door"] else punches.attendance()
     punches = (
-        AttendancePunch.objects
+        punches
         .select_related("device")
         .filter(punch_time__gte=start, punch_time__lt=end)
     )
@@ -190,21 +200,31 @@ def daily_rows(filters):
 
 
 def _absent_rows(filters, directory, groups):
-    users = DeviceUser.objects.all()
+    # People registered only at a door-access device are expected to punch
+    # just for the days before it stopped taking attendance.
+    start, _ = _bounds(filters)
+    users = DeviceUser.objects.select_related("device").filter(
+        Q(device__purpose=BiometricDevice.ATTENDANCE)
+        | Q(device__door_only_from__gt=start)
+    )
     if filters["device_id"]:
         users = users.filter(device_id=filters["device_id"])
     if filters["pin"]:
         users = users.filter(pin__icontains=filters["pin"])
 
     people = {}
-    for user in users.only("device_id", "pin"):
-        people.setdefault(user.pin, user.device_id)
+    for user in users:
+        until = date.max
+        if user.device.purpose == BiometricDevice.DOOR:
+            until = timezone.localdate(user.device.door_only_from)
+        if user.pin not in people or until > people[user.pin][1]:
+            people[user.pin] = (user.device_id, until)
 
     today = timezone.localdate()
     day = filters["start"]
     while day <= min(filters["end"], today):
-        for pin, device_id in people.items():
-            if (day, pin) in groups:
+        for pin, (device_id, until) in people.items():
+            if day >= until or (day, pin) in groups:
                 continue
             yield {
                 "date": day.isoformat(),
@@ -266,7 +286,8 @@ def _filename(kind, filters, extension):
     start = filters["start"].isoformat()
     end = filters["end"].isoformat()
     span = start if start == end else f"{start}_to_{end}"
-    return f"attendance-{kind}-{span}.{extension}"
+    prefix = "door-access" if filters["door"] else f"attendance-{kind}"
+    return f"{prefix}-{span}.{extension}"
 
 
 def _csv_safe(value):
@@ -397,6 +418,8 @@ def export_report(request, kind):
     except ReportError as exc:
         return JsonResponse({"error": str(exc)}, status=400)
 
+    if filters["door"]:
+        title = "Door access"
     filename = _filename(kind, filters, file_format)
     if file_format == "csv":
         return build_csv(rows, columns, filename)

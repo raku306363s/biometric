@@ -3,6 +3,21 @@ from django.db import models
 
 
 class BiometricDevice(models.Model):
+    ICLOCK = "ICLOCK"
+    HIKVISION = "HIKVISION"
+    PROTOCOL_CHOICES = [
+        (ICLOCK, "eSSL / ZKTeco (device sends to the server)"),
+        (HIKVISION, "Hikvision ISAPI (server reads the device)"),
+    ]
+    ATTENDANCE = "ATTENDANCE"
+    DOOR = "DOOR"
+    PURPOSE_CHOICES = [
+        (ATTENDANCE, "Attendance"),
+        (DOOR, "Door access only"),
+    ]
+    # Stands in for the serial number until a terminal is first reached.
+    PENDING_SERIAL = "PENDING-"
+
     name = models.CharField(max_length=100)
     serial_number = models.CharField(max_length=100, unique=True)
     ip_address = models.GenericIPAddressField()
@@ -23,6 +38,22 @@ class BiometricDevice(models.Model):
     attlog_stamp = models.CharField(max_length=30, blank=True)
     operlog_stamp = models.CharField(max_length=30, blank=True)
     last_attlog_at = models.DateTimeField(null=True, blank=True)
+
+    protocol = models.CharField(
+        max_length=20, choices=PROTOCOL_CHOICES, default=ICLOCK
+    )
+    purpose = models.CharField(
+        max_length=20, choices=PURPOSE_CHOICES, default=ATTENDANCE
+    )
+    # For DOOR devices: punches before this moment still count as attendance.
+    door_only_from = models.DateTimeField(null=True, blank=True)
+    # Hikvision only: time of the newest event read, and the last problem.
+    event_cursor = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=255, blank=True)
+
+    @property
+    def serial_pending(self):
+        return self.serial_number.startswith(self.PENDING_SERIAL)
 
     def __str__(self):
         return f"{self.name} ({self.serial_number})"
@@ -48,7 +79,28 @@ class DeviceRequestLog(models.Model):
         return f"{self.method} {self.path} - {self.received_at}"
 
 
+class AttendancePunchQuerySet(models.QuerySet):
+    _DOOR = models.Q(device__purpose=BiometricDevice.DOOR) & (
+        models.Q(device__door_only_from__isnull=True)
+        | models.Q(punch_time__gte=models.F("device__door_only_from"))
+    )
+
+    def attendance(self):
+        """Punches that count for attendance."""
+        return self.filter(
+            models.Q(device__isnull=True)
+            | models.Q(device__purpose=BiometricDevice.ATTENDANCE)
+            | models.Q(punch_time__lt=models.F("device__door_only_from"))
+        )
+
+    def door_access(self):
+        """Entries at doors that are not used for attendance."""
+        return self.filter(self._DOOR)
+
+
 class AttendancePunch(models.Model):
+    objects = AttendancePunchQuerySet.as_manager()
+
     device = models.ForeignKey(
         BiometricDevice,
         on_delete=models.SET_NULL,

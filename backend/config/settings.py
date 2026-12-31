@@ -148,6 +148,14 @@ ADMS_ONLINE_MINUTES = int(os.getenv("ADMS_ONLINE_MINUTES", "2"))
 # Days of raw request logs kept by `manage.py prune_request_logs`.
 ADMS_REQUEST_LOG_DAYS = int(os.getenv("ADMS_REQUEST_LOG_DAYS", "30"))
 
+# ---------------------------------------------------------------------------
+# Hikvision entrance terminal (read by `manage.py poll_hikvision`)
+# ---------------------------------------------------------------------------
+
+HIKVISION_USERNAME = os.getenv("HIKVISION_USERNAME", "admin")
+HIKVISION_PASSWORD = os.getenv("HIKVISION_PASSWORD", "")
+HIKVISION_POLL_SECONDS = max(int(os.getenv("HIKVISION_POLL_SECONDS", "30")), 5)
+
 # Attendance page: first punch after this time (plus the grace minutes)
 # counts as late.
 ATTENDANCE_WORK_START = os.getenv("ATTENDANCE_WORK_START", "09:30")

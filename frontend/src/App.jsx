@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import './App.css'
 import ReportsPage from './ReportsPage'
 import AttendancePage from './AttendancePage'
+import DeviceSettings, { deviceUse } from './DeviceSettings'
 import EmployeeCodesEditor from './EmployeeCodesEditor'
 import { DeviceUserChanges, DeviceUserForm, privilegeLabel } from './DeviceUserAdmin'
 
@@ -25,6 +26,7 @@ function App() {
   const [changesKey, setChangesKey] = useState(0)
   const [selectedUsers, setSelectedUsers] = useState({})
   const [syncMessage, setSyncMessage] = useState('')
+  const [deviceForm, setDeviceForm] = useState(null)
 
   const [deviceUsers, setDeviceUsers] = useState([])
   const [usersLoading, setUsersLoading] = useState(false)
@@ -277,6 +279,7 @@ function App() {
       const parts = []
       if (data.queued.length) parts.push(`Asked ${data.queued.join(', ')} for their user lists. New users appear here within a minute or two; press Refresh.`)
       if (data.not_enabled.length) parts.push(`${data.not_enabled.join(', ')} not enabled for commands yet.`)
+      if (data.automatic?.length) parts.push(`${data.automatic.join(', ')} updates by itself about every 10 minutes.`)
       setSyncMessage(parts.join(' '))
     } catch (err) {
       setSyncMessage(err.message || 'Unable to request a sync')
@@ -551,7 +554,7 @@ function App() {
                 {!loading && devices.map(device => (
                   <article
                     className="device-card clickable-device"
-                    key={device.serial_number}
+                    key={device.id}
                     onClick={() => {
                       setSelectedDeviceId(device.id)
                       setPage('device-detail')
@@ -564,12 +567,13 @@ function App() {
                       </span>
                     </div>
                     <h3>{device.name}</h3>
-                    <p className="serial">{device.serial_number}</p>
+                    <p className="serial">{device.serial_number || 'Not connected yet'}</p>
                     <div className="device-detail"><span>IP Address</span><strong>{device.ip_address}</strong></div>
                     <div className="device-detail"><span>Port</span><strong>{device.port}</strong></div>
                     <div className="device-detail"><span>Last communication</span><strong>{formatDate(device.last_seen)}</strong></div>
                     <div className="device-detail"><span>Last attendance upload</span><strong>{formatDate(device.last_attlog_at)}</strong></div>
-                    <div className="device-note">{device.is_active ? 'Device active' : 'Device deactivated'}</div>
+                    <div className="device-note">{deviceUse(device)}{device.is_active ? '' : ' · Deactivated'}</div>
+                    {device.last_error && <div className="change-note">{device.last_error}</div>}
                     <button className="manage-link" onClick={() => navigate('devices')}>Manage device →</button>
                   </article>
                 ))}
@@ -614,7 +618,7 @@ function App() {
                 <h2>Biometric Device Management</h2>
                 <p>View registered terminals and monitor device communication.</p>
               </div>
-              <span className="standalone">READ ONLY</span>
+              <span className="standalone">{user.role === 'Administrator' ? 'EDITABLE' : 'READ ONLY'}</span>
             </section>
 
             <section className="stats-grid device-summary">
@@ -646,9 +650,16 @@ function App() {
                   <h2>Registered Devices</h2>
                   <p>Device details and current communication status</p>
                 </div>
-                <button className="refresh-button" onClick={loadDevices} disabled={deviceLoading}>
-                  {deviceLoading ? 'Refreshing...' : '↻ Refresh'}
-                </button>
+                <div className="quick-ranges">
+                  {user.role === 'Administrator' && (
+                    <button className="primary-button" onClick={() => setDeviceForm({})}>
+                      + Add entrance terminal
+                    </button>
+                  )}
+                  <button className="refresh-button" onClick={loadDevices} disabled={deviceLoading}>
+                    {deviceLoading ? 'Refreshing...' : '↻ Refresh'}
+                  </button>
+                </div>
               </div>
 
               <div className="device-toolbar">
@@ -685,7 +696,7 @@ function App() {
                       </span>
                     </div>
                     <h3>{device.name}</h3>
-                    <p className="serial">Serial: {device.serial_number}</p>
+                    <p className="serial">Serial: {device.serial_number || 'read on first connection'}</p>
                     <div className="device-detail"><span>IP Address</span><strong>{device.ip_address}</strong></div>
                     <div className="device-detail"><span>Communication port</span><strong>{device.port}</strong></div>
                     <div className="device-detail"><span>Last communication</span><strong>{formatDate(device.last_seen)}</strong></div>
@@ -694,10 +705,12 @@ function App() {
                     <div className="device-detail"><span>Users / fingerprints / logs</span><strong>{device.user_count ?? '—'} / {device.fingerprint_count ?? '—'} / {device.attendance_count ?? '—'}</strong></div>
                     <div className="device-detail"><span>Registered on</span><strong>{formatDate(device.created_at)}</strong></div>
                     <div className="device-note">
-                      {device.is_active ? 'Active device' : 'Deactivated device'}
+                      {deviceUse(device)}
                       {' · '}
-                      {device.full_protocol ? 'Full protocol enabled' : 'Basic mode (attendance only)'}
+                      {device.is_active ? 'Active device' : 'Deactivated device'}
+                      {device.protocol === 'ICLOCK' && (device.full_protocol ? ' · Full protocol enabled' : ' · Basic mode (no commands)')}
                     </div>
+                    {device.last_error && <div className="change-note">{device.last_error}</div>}
                   </article>
                 ))}
               </div>
@@ -745,6 +758,11 @@ function App() {
               <button className="refresh-button" onClick={() => navigate('devices')}>
                 ← Back to Devices
               </button>
+              {user.role === 'Administrator' && detailData && (
+                <button className="refresh-button" onClick={() => setDeviceForm(detailData.device)}>
+                  Device settings
+                </button>
+              )}
               <button
                 className="refresh-button"
                 onClick={() => loadDeviceDetail(selectedDeviceId)}
@@ -757,12 +775,14 @@ function App() {
             {detailLoading && !detailData && <p>Loading device details...</p>}
             {detailError && <div className="api-error">Device details error: {detailError}</div>}
 
+            {detailData?.device.last_error && <div className="api-error">{detailData.device.last_error}</div>}
+
             {detailData && (
               <>
                 <section className="welcome">
                   <div>
                     <h2>{detailData.device.name}</h2>
-                    <p>Serial number: {detailData.device.serial_number}</p>
+                    <p>Serial number: {detailData.device.serial_number || 'read on first connection'}</p>
                   </div>
                   <span className={`status ${detailData.device.is_online ? 'connected' : 'registered'}`}>
                     <i></i>{detailData.device.is_online ? 'Online' : 'Offline'}
@@ -797,6 +817,10 @@ function App() {
                   </div>
                   <div className="stat-card">
                     <div className="detail-row">
+                      <span>Used for</span>
+                      <strong>{deviceUse(detailData.device)}</strong>
+                    </div>
+                    <div className="detail-row">
                       <span>Last communication</span>
                       <strong>{formatDate(detailData.device.last_seen)}</strong>
                     </div>
@@ -824,7 +848,9 @@ function App() {
                     </div>
                     <div className="detail-row">
                       <span>Protocol mode</span>
-                      <strong>{detailData.device.full_protocol ? 'Full (options and commands)' : 'Basic (attendance only)'}</strong>
+                      <strong>{detailData.device.protocol === 'HIKVISION'
+                        ? 'Hikvision ISAPI (read by the server)'
+                        : detailData.device.full_protocol ? 'Full (options and commands)' : 'Basic (no commands)'}</strong>
                     </div>
                     <div className="detail-row">
                       <span>Last registration handshake</span>
@@ -833,6 +859,7 @@ function App() {
                   </div>
                 </section>
 
+                {detailData.device.protocol === 'ICLOCK' && (<>
                 <section className="section">
                   <div className="section-heading">
                     <div>
@@ -908,6 +935,7 @@ function App() {
                     </table>
                   </div>
                 </section>
+                </>)}
               </>
             )}
           </section>
@@ -982,10 +1010,10 @@ function App() {
                           <input
                             type="checkbox"
                             aria-label="Select all"
-                            checked={deviceUsers.length > 0 && deviceUsers.every(item => selectedUsers[item.id])}
+                            checked={deviceUsers.some(item => item.can_edit) && deviceUsers.every(item => !item.can_edit || selectedUsers[item.id])}
                             onChange={e => {
                               const next = {}
-                              if (e.target.checked) deviceUsers.forEach(item => { next[item.id] = item })
+                              if (e.target.checked) deviceUsers.filter(item => item.can_edit).forEach(item => { next[item.id] = item })
                               setSelectedUsers(next)
                             }}
                           />
@@ -1015,6 +1043,7 @@ function App() {
                               type="checkbox"
                               aria-label={`Select ${item.pin}`}
                               checked={!!selectedUsers[item.id]}
+                              disabled={!item.can_edit}
                               onChange={e => {
                                 const next = { ...selectedUsers }
                                 if (e.target.checked) next[item.id] = item
@@ -1032,8 +1061,12 @@ function App() {
                         <td>{formatDate(item.last_seen_on_device)}</td>
                         {user.role === 'Administrator' && (
                           <td className="row-actions">
-                            <button className="refresh-button small-button" onClick={() => setUserAction({ mode: 'edit', user: item })}>Edit</button>
-                            <button className="refresh-button small-button danger-outline" onClick={() => setUserAction({ mode: 'delete', user: item })}>Delete</button>
+                            {item.can_edit ? (
+                              <>
+                                <button className="refresh-button small-button" onClick={() => setUserAction({ mode: 'edit', user: item })}>Edit</button>
+                                <button className="refresh-button small-button danger-outline" onClick={() => setUserAction({ mode: 'delete', user: item })}>Delete</button>
+                              </>
+                            ) : <span className="sub-text">Managed on the terminal</span>}
                           </td>
                         )}
                       </tr>
@@ -1149,6 +1182,17 @@ function App() {
             </section>
           </>
         )}
+
+        <DeviceSettings
+          device={deviceForm}
+          csrfToken={csrfToken}
+          onClose={() => setDeviceForm(null)}
+          onSaved={() => {
+            loadDevices()
+            loadDashboard()
+            if (page === 'device-detail') loadDeviceDetail(selectedDeviceId)
+          }}
+        />
 
         {page === 'reports' && <ReportsPage devices={devices} />}
         {page === 'attendance' && <AttendancePage devices={devices} />}

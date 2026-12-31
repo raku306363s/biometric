@@ -138,10 +138,10 @@ def _target_devices(device_id, pin=None):
                 DeviceUser.objects.filter(pin=pin).values_list("device_id", flat=True)
             )
             devices = devices.filter(id__in=holding)
-        from .views import uses_full_protocol
+        from .views import accepts_commands
 
         # "All" means every device that accepts commands.
-        return [d for d in devices if uses_full_protocol(d.serial_number)]
+        return [d for d in devices if accepts_commands(d)]
     try:
         return [BiometricDevice.objects.get(id=int(device_id))]
     except (ValueError, TypeError, BiometricDevice.DoesNotExist) as exc:
@@ -149,9 +149,14 @@ def _target_devices(device_id, pin=None):
 
 
 def _check_enabled(devices):
-    from .views import uses_full_protocol
+    from .views import accepts_commands
 
-    disabled = [d.name for d in devices if not uses_full_protocol(d.serial_number)]
+    if any(d.protocol != BiometricDevice.ICLOCK for d in devices):
+        raise UserChangeError(
+            "Users of the entrance terminal are managed on the terminal or its "
+            "web page. The list here follows it automatically."
+        )
+    disabled = [d.name for d in devices if not accepts_commands(d)]
     if disabled:
         raise UserChangeError(
             "Commands are not enabled for: " + ", ".join(disabled)
@@ -389,7 +394,7 @@ def delete_device_user(request):
     if data is None:
         return JsonResponse({"error": "Invalid request"}, status=400)
 
-    from .views import uses_full_protocol
+    from .views import accepts_commands
 
     if "items" in data:
         items = data.get("items")
@@ -408,7 +413,7 @@ def delete_device_user(request):
                 return JsonResponse({"error": "Invalid selection."}, status=400)
             if not PIN_RE.match(pin):
                 return JsonResponse({"error": f"Invalid PIN {pin}."}, status=400)
-            if not uses_full_protocol(device.serial_number):
+            if not accepts_commands(device):
                 return JsonResponse(
                     {"error": f"Commands are not enabled for {device.name}."}, status=400
                 )
