@@ -172,7 +172,10 @@ def redact(text):
 
 
 def verify_label(value):
-    return VERIFY_TYPES.get(str(value), f"Other ({value})" if value else "")
+    value = str(value or "")
+    if value and not value.isdigit():
+        return value  # Already text, e.g. "Face + fingerprint".
+    return VERIFY_TYPES.get(value, f"Other ({value})" if value else "")
 
 
 def state_label(value):

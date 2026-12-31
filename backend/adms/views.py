@@ -36,6 +36,14 @@ def uses_full_protocol(serial):
     return "*" in allowed or serial in allowed
 
 
+def accepts_commands(device):
+    """True if users and commands can be sent to this device."""
+    return (
+        device.protocol == BiometricDevice.ICLOCK
+        and uses_full_protocol(device.serial_number)
+    )
+
+
 def is_device_online(device, now=None):
     now = now or timezone.now()
     minutes = getattr(settings, "ADMS_ONLINE_MINUTES", 2)
@@ -171,14 +179,17 @@ def sync_device_users(request):
     """POST: ask every enabled device to upload its full user list."""
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
-    queued, skipped = [], []
+    queued, skipped, automatic = [], [], []
     for device in BiometricDevice.objects.filter(is_active=True).order_by("name"):
-        if not uses_full_protocol(device.serial_number):
+        if device.protocol == BiometricDevice.HIKVISION:
+            automatic.append(device.name)
+            continue
+        if not accepts_commands(device):
             skipped.append(device.name)
             continue
         queue_user_sync(device)
         queued.append(device.name)
-    return JsonResponse({"queued": queued, "not_enabled": skipped})
+    return JsonResponse({"queued": queued, "not_enabled": skipped, "automatic": automatic})
 
 
 def _handle_getrequest(request, device, serial):
@@ -258,6 +269,7 @@ def adms_receiver(request, endpoint=None):
         device = BiometricDevice.objects.filter(
             serial_number=serial,
             is_active=True,
+            protocol=BiometricDevice.ICLOCK,
         ).first()
 
     body = request.body[:MAX_BODY_BYTES].decode("utf-8", errors="replace")
@@ -309,7 +321,7 @@ def device_payload(device, now=None):
     return {
         "id": device.id,
         "name": device.name,
-        "serial_number": device.serial_number,
+        "serial_number": "" if device.serial_pending else device.serial_number,
         "ip_address": device.ip_address,
         "port": device.port,
         "is_active": device.is_active,
@@ -323,7 +335,15 @@ def device_payload(device, now=None):
         "info_updated_at": _iso(device.info_updated_at),
         "registered_at": _iso(device.registered_at),
         "last_attlog_at": _iso(device.last_attlog_at),
-        "full_protocol": uses_full_protocol(device.serial_number),
+        "protocol": device.protocol,
+        "purpose": device.purpose,
+        "door_only_from": (
+            timezone.localdate(device.door_only_from).isoformat()
+            if device.door_only_from else None
+        ),
+        "serial_pending": device.serial_pending,
+        "last_error": device.last_error,
+        "full_protocol": accepts_commands(device),
     }
 
 
@@ -339,7 +359,7 @@ def dashboard_api(request):
     online_count = sum(1 for item in device_data if item["is_online"])
 
     attendance = (
-        AttendancePunch.objects
+        AttendancePunch.objects.attendance()
         .select_related("device")
         .order_by("-punch_time", "-received_at")[:10]
     )
@@ -373,7 +393,7 @@ def dashboard_api(request):
 
     local_now = timezone.localtime(now)
     day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_punches = AttendancePunch.objects.filter(
+    today_punches = AttendancePunch.objects.attendance().filter(
         punch_time__gte=day_start,
         punch_time__lt=day_start + timedelta(days=1),
     )
@@ -384,13 +404,13 @@ def dashboard_api(request):
             "registered_devices": devices.count(),
             "active_devices": devices.filter(is_active=True).count(),
             "online_devices": online_count,
-            "attendance_records": AttendancePunch.objects.count(),
+            "attendance_records": AttendancePunch.objects.attendance().count(),
             "punches_today": today_punches.count(),
             "present_today": (
                 today_punches.values("employee_pin").distinct().count()
             ),
             "unique_employee_pins": (
-                AttendancePunch.objects
+                AttendancePunch.objects.attendance()
                 .values("employee_pin")
                 .distinct()
                 .count()
@@ -537,6 +557,7 @@ def device_users_api(request):
             "id": user.id,
             "device_id": user.device_id,
             "device_name": user.device.name,
+            "can_edit": user.device.protocol == BiometricDevice.ICLOCK,
             "pin": user.pin,
             "name": user.name,
             "card_number": user.card_number,
@@ -630,7 +651,13 @@ def queue_device_command(request, device_id):
             status=400,
         )
 
-    if not uses_full_protocol(device.serial_number):
+    if device.protocol != BiometricDevice.ICLOCK:
+        return JsonResponse(
+            {"error": "This terminal does not take commands from the console."},
+            status=409,
+        )
+
+    if not accepts_commands(device):
         return JsonResponse(
             {
                 "error": (

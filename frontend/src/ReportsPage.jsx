@@ -29,6 +29,7 @@ function ReportsPage({ devices }) {
     const params = new URLSearchParams({ start, end })
     if (deviceId !== 'all') params.set('device_id', deviceId)
     if (pin.trim()) params.set('pin', pin.trim())
+    if (view === 'door') params.set('log', 'door')
     if (view === 'daily' && includeAbsent) params.set('include_absent', '1')
     Object.entries(extra || {}).forEach(([key, value]) => params.set(key, value))
     return params.toString()
@@ -93,6 +94,9 @@ function ReportsPage({ devices }) {
           </button>
           <button className={view === 'punches' ? 'active' : ''} onClick={() => { setView('punches'); setPage(1) }}>
             All punches
+          </button>
+          <button className={view === 'door' ? 'active' : ''} onClick={() => { setView('door'); setPage(1) }}>
+            Door access
           </button>
         </div>
 
@@ -219,7 +223,7 @@ function ReportsPage({ devices }) {
           )}
         </div>
 
-        {view === 'punches' && data && totalPages > 1 && (
+        {view !== 'daily' && data && totalPages > 1 && (
           <div className="pager">
             <button className="refresh-button" disabled={page <= 1 || loading} onClick={() => setPage(page - 1)}>← Previous</button>
             <span>Page {page} of {totalPages} · {data.count} punches</span>
@@ -228,6 +232,7 @@ function ReportsPage({ devices }) {
         )}
 
         <p className="page-note">
+          {view === 'door' && 'Entries at devices set to door access only. They do not count as attendance. '}
           Days run midnight to midnight (India time). The devices send the same state for every punch,
           so the first punch of the day is treated as in and the last as out. Ranges are limited to 92 days.
         </p>
